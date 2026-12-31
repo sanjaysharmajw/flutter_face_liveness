@@ -20,7 +20,10 @@ class HumanValidationResult {
 }
 
 class HumanValidator {
-  final AntiSpoofEngine _engine = AntiSpoofEngine();
+  HumanValidator({double threshold = 0.50})
+      : _engine = AntiSpoofEngine(threshold: threshold);
+
+  final AntiSpoofEngine _engine;
 
   HumanValidationResult validate(FaceData face, {FrameQuality? quality}) {
     final result = _engine.validate(face, quality: quality);

@@ -1,4 +1,3 @@
-import 'dart:io' show Platform;
 import 'dart:math' show log;
 
 import '../ml/face_detector_service.dart';
@@ -324,68 +323,24 @@ class ReplayAnalyzer {
 /// Each of the 16 values is the mean Y-plane luma (0–255) of one quarter-face
 /// sub-block, sampled at every 4th pixel for speed.
 ///
-/// Handles both iOS (BGRA8888) and Android (NV21) raw frames, including the
-/// sensor-orientation reversal required to map ML Kit bbox coordinates back to
-/// raw-pixel space on Android.
+/// The box is in ML Kit's upright space; the grid is read in buffer order.
 List<int> computeFaceFingerprint(RawFrameData frame, double bL, double bT, double bR, double bB) {
-  final bytes = frame.imageBytes;
-  final iw    = frame.imageWidth;
-  final ih    = frame.imageHeight;
-
-  int fx0, fy0, fw, fh;
-  if (Platform.isIOS) {
-    fx0 = bL.toInt().clamp(0, iw - 1);
-    fy0 = bT.toInt().clamp(0, ih - 1);
-    fw  = (bR - bL).toInt().clamp(4, iw - fx0);
-    fh  = (bB - bT).toInt().clamp(4, ih - fy0);
-  } else {
-    late double nl, nt, nr, nb;
-    switch (frame.sensorOrientation) {
-      case 270:
-        nl = bT;           nt = ih - 1 - bR;
-        nr = bB;           nb = ih - 1 - bL;
-      case 90:
-        nl = iw - 1 - bB;  nt = bL;
-        nr = iw - 1 - bT;  nb = bR;
-      case 180:
-        nl = iw - 1 - bR;  nt = ih - 1 - bB;
-        nr = iw - 1 - bL;  nb = ih - 1 - bT;
-      default:
-        nl = bL; nt = bT; nr = bR; nb = bB;
-    }
-    fx0 = nl.toInt().clamp(0, iw - 1);
-    fy0 = nt.toInt().clamp(0, ih - 1);
-    fw  = (nr - nl).toInt().clamp(4, iw - fx0);
-    fh  = (nb - nt).toInt().clamp(4, ih - fy0);
-  }
+  final sampler = frame.sampler;
+  final box = sampler.bufferBox(bL, bT, bR, bB);
+  final fw = box.right - box.left, fh = box.bottom - box.top;
 
   const g = 4; // grid size
   final result = List<int>.filled(g * g, 0);
 
   for (int gy = 0; gy < g; gy++) {
     for (int gx = 0; gx < g; gx++) {
-      final rx0 = (fx0 + fw *  gx      ~/ g).clamp(0, iw - 1);
-      final ry0 = (fy0 + fh *  gy      ~/ g).clamp(0, ih - 1);
-      final rx1 = (fx0 + fw * (gx + 1) ~/ g).clamp(1, iw);
-      final ry1 = (fy0 + fh * (gy + 1) ~/ g).clamp(1, ih);
-
+      final ry1 = box.top + fh * (gy + 1) ~/ g;
+      final rx1 = box.left + fw * (gx + 1) ~/ g;
       int sum = 0, count = 0;
-      if (Platform.isIOS) {
-        // BGRA8888: BT.601 luma = (77R + 150G + 29B) >> 8
-        for (int y = ry0; y < ry1; y += 4) {
-          for (int x = rx0; x < rx1; x += 4) {
-            final p = (y * iw + x) * 4;
-            sum += (77 * bytes[p + 2] + 150 * bytes[p + 1] + 29 * bytes[p]) >> 8;
-            count++;
-          }
-        }
-      } else {
-        // NV21: Y plane occupies first iw×ih bytes
-        for (int y = ry0; y < ry1; y += 4) {
-          for (int x = rx0; x < rx1; x += 4) {
-            final idx = y * iw + x;
-            if (idx < iw * ih) { sum += bytes[idx] & 0xFF; count++; }
-          }
+      for (int y = box.top + fh * gy ~/ g; y < ry1; y += 4) {
+        for (int x = box.left + fw * gx ~/ g; x < rx1; x += 4) {
+          sum += sampler.lumaAt(x, y);
+          count++;
         }
       }
       result[gy * g + gx] = count > 0 ? (sum ~/ count) : 0;

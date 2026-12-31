@@ -1,6 +1,6 @@
 # flutter_face_liveness
 
-[![pub version](https://img.shields.io/badge/pub-3.7.1-blue)](https://pub.dev/packages/flutter_face_liveness)
+[![pub version](https://img.shields.io/badge/pub-3.8.0-blue)](https://pub.dev/packages/flutter_face_liveness)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20iOS-green.svg)]()
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-☕-yellow)](https://buymeacoffee.com/sanjaysharmajw)
@@ -55,13 +55,13 @@ Production-ready AI-powered Flutter SDK for **real-time face liveness detection,
 | **Best-Frontal Capture** | `enableBestFrontalCapture: true` — auto-captures the most-frontal frame of the session as an upright JPEG (`LivenessResult.bestFrontalImageBytes`), e.g. for a KYC review screen |
 | **New/Returning** | `isFaceIdNew` flag — first-time or returning face |
 | **Anti-Spoof** | 9-signal composite engine — eye variance, geometry, pose, micro-motion, quality, tracking, brightness variance, motion jitter |
-| **8-Signal Replay Detection** | Five new pure-Dart signals (S5–S8) run alongside MiniFASNet. Final score = min of all signals — must defeat every layer simultaneously |
+| **8-Signal Replay Detection** | Five new pure-Dart signals (S5–S8) run alongside MiniFASNet. The anti-spoof model, screen, motion and geometry signals can each reject the session alone; the noisier signals are averaged |
 | **Screen Detection** | Specular highlight density + skin chromatic warmth (iOS) + temporal backlight stability |
 | **Optical Flow** | 32×32 face thumbnail block-MAD: stasis detection + spatial variance for static/rigid replay |
-| **Face Geometry** | 3-D depth via cos(yaw) correlation · eye-ratio consistency · landmark velocity naturalness |
-| **TFLite Models** | FaceAntiSpoofing (3.9 MB) + MiniFASNet-V2 (1.7 MB) — both auto-download & run in background isolates |
+| **Face Geometry** | Eye symmetry · eye-ratio consistency · landmark velocity naturalness |
+| **TFLite Model** | MiniFASNet-V2 (1.7 MB) — auto-downloads, checked by SHA-256, runs once per frame in a background isolate for both `enableTFLite` and `enableVideoReplayDetection` |
 | **Frame Quality** | BT.601 platform-correct brightness (NV21 + BGRA8888), blur, overexposure — 6-frame debounce |
-| **Face Mesh** | MediaPipe Face Mesh (468 3-D landmarks) via `enableFaceMesh: true` — depth score exposed via `liveMeshDepthScore` |
+| **Face Mesh** | MediaPipe Face Mesh (468 3-D landmarks) via `enableFaceMesh: true` — depth score exposed via `liveMeshDepthScore`. Android only |
 | **Replay Guard** | FNV-1a frame hashing detects looped / static-image attacks |
 | **Session Security** | Cryptographically unique session IDs via `Random.secure()` |
 | **Action Randomisation** | Fisher-Yates shuffle prevents predictable replay attacks |
@@ -77,18 +77,18 @@ Production-ready AI-powered Flutter SDK for **real-time face liveness detection,
 
 ### How it works
 
-Every frame is analysed by up to 8 independent signals. At session end, the **minimum score across all signals** is the final replay decision. An attacker must simultaneously defeat every single layer.
+Every frame is analysed by up to 8 independent signals. At session end S1, S2, S3 and S5 are **averaged**, because each of them alone is sometimes low for a real person. The final score is the **minimum** of that average, S4, S6, S7 and S8, so any one of those four can reject the session.
 
 | # | Signal | Type | What it catches |
 |---|--------|------|----------------|
 | S1 | Spatial Laplacian variance | Pixel analysis | H.264 compression smooths skin micro-texture (pores, wrinkles) |
 | S2 | Temporal brightness variance | History | Screen backlight is perfectly stable; real rooms fluctuate |
 | S3 | Motion heterogeneity CV² | 9-region AEC-invariant | Uniform AEC gain = screen; non-uniform regional motion = real face |
-| S4 | MiniFASNet-V2 TFLite | Deep learning | Learned anti-spoof features across face texture + geometry |
+| S4 | MiniFASNet-V2 TFLite | Deep learning | Learned anti-spoof features across face texture + geometry; median of the recent frames |
 | S5 | ReplayAnalyzer | Multi-signal | Perceptual fingerprint (loop detection) + angular micro-jitter (stabilised video) + motion direction entropy + blink consistency |
 | S6 | ScreenArtifactDetector | Pixel analysis | Specular highlights (screen glare) + skin chromatic warmth (LCD blue boost) + backlight stability |
 | S7 | OpticalFlowAnalyzer | Frame differencing | Stasis (static photo) + rigid-body motion (replay on tripod) |
-| S8 | FaceGeometryAnalyzer | Landmark-based | Flat surface (no 3-D depth via cos(yaw)) + no micro-tremor (landmark velocity) + eye asymmetry |
+| S8 | FaceGeometryAnalyzer | Landmark-based | No micro-tremor (landmark velocity) + eye asymmetry + implausible eye distance |
 
 ### Enable it
 
@@ -125,7 +125,8 @@ Replay detection performance depends on camera sensor quality. For best results:
 
 - **Good lighting** — low-light scenes reduce texture variance (S1) and may lower the score on genuine faces. Move to a well-lit area or lower `videoReplayThreshold` slightly.
 - **Low-end devices** — older camera sensors produce noisier frames. If you see occasional false rejections, adjust `videoReplayThreshold` from `0.50` down to `0.40`–`0.45`.
-- **High-security apps** — raise `videoReplayThreshold` to `0.60`+ and combine with `enableTFLite: true` for maximum protection.
+- **High-security apps** — raise `videoReplayThreshold` to `0.60`+ after testing with your own users, and add a server-side check.
+- **Test with real people, photos and videos on your devices** before relying on any threshold. No on-device check stops every attack.
 
 ```dart
 // Standard (balanced)
@@ -226,7 +227,7 @@ FlutterFaceLiveness(
 
 ```yaml
 dependencies:
-  flutter_face_liveness: ^3.7.1
+  flutter_face_liveness: ^3.8.0
 ```
 
 ### 2. Platform permissions
@@ -251,9 +252,9 @@ dependencies:
 | Platform | Minimum | Notes |
 |----------|---------|-------|
 | Android  | API 26 (Android 8.0) | Required by TFLite Flutter 0.12+ |
-| iOS      | iOS 13.0 | |
-| Dart     | 3.0.0 | |
-| Flutter  | 3.10.0 | |
+| iOS      | iOS 15.0 | iOS 15.5 if you stay on `google_mlkit_face_detection` 0.15.x (CocoaPods) |
+| Dart     | 3.12.0 | |
+| Flutter  | 3.44.0 | Required by the ML Kit plugins |
 
 **Android** — `android/app/build.gradle`:
 
@@ -274,7 +275,50 @@ dependency_overrides:
       ref: main
 ```
 
-### 5. iOS Swift Package Manager (optional)
+### 5. Android Gradle Plugin 9: align the JVM targets
+
+With AGP 9 the build can stop in `tflite_flutter` with this error:
+
+```
+Execution failed for task ':tflite_flutter:compileDebugKotlin'.
+> Inconsistent JVM Target Compatibility Between Java and Kotlin Tasks
+```
+
+`tflite_flutter` sets a Java target but no Kotlin target. Until it does, add this to the end of your app's **root** Gradle file.
+
+`android/build.gradle.kts`:
+
+```kotlin
+subprojects {
+    tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+        val javaTask = project.tasks.withType<JavaCompile>()
+            .findByName(name.replace("Kotlin", "JavaWithJavac"))
+        if (javaTask != null) {
+            compilerOptions.jvmTarget.set(
+                org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget(javaTask.targetCompatibility))
+        }
+    }
+}
+```
+
+`android/build.gradle`:
+
+```groovy
+subprojects {
+    tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+        def javaTask = project.tasks.withType(JavaCompile)
+            .findByName(name.replace("Kotlin", "JavaWithJavac"))
+        if (javaTask != null) {
+            compilerOptions.jvmTarget.set(
+                org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget(javaTask.targetCompatibility))
+        }
+    }
+}
+```
+
+You no longer need to override `compileSdk` for this plugin.
+
+### 6. iOS Swift Package Manager (optional)
 
 If your app has `flutter config --enable-swift-package-manager` enabled, this plugin's `Package.swift` product name follows Flutter's required hyphenated naming convention (`flutter-face-liveness`) — no extra setup needed, just make sure you're on `v3.4.0`+ (earlier versions used an underscored product name that fails SPM resolution with `product 'flutter-face-liveness' ... not found`).
 
@@ -309,7 +353,9 @@ FlutterFaceLiveness(
 
 ## Face Identity (Face ID)
 
-> **Key guarantee:** A Face ID (`FID-XXXX`) is permanently tied to one physical person's face — across sessions, restarts, days, and lighting changes. Embeddings are stored **encrypted on-device** (XOR stream cipher, per-installation key).
+> **Key guarantee:** A Face ID (`FID-XXXX`) is permanently tied to one physical person's face — across sessions, restarts, days, and lighting changes. Embeddings stay **on the device**, obfuscated with a per-installation XOR key. That key is stored next to the data, so this does not protect against someone who can read the app's private storage.
+>
+> **Upgrading to 3.8.0:** faces saved by earlier versions are deleted and people must register again. See the [changelog](CHANGELOG.md).
 >
 > ```
 > Day 1  →  FID-3A9F2B1C4E8D7F62   isFaceIdNew: true
@@ -384,11 +430,13 @@ service.dispose();
 
 | Threshold | Behaviour |
 |-----------|-----------|
-| `0.72` | Lenient |
-| `0.82` | **Default** — gallery-based best-of-5 matching |
-| `0.86` | Stricter — recommended for banking / high-security |
+| `0.60` | Lenient |
+| `0.70` | **Default** — gallery-based best-of-5 matching |
+| `0.80` | Stricter — more registered people will need a second try |
 
-> **`registrationDuplicateThreshold`** (default `0.75`) — used only in `registrationOnly` mode. Intentionally lower than `faceIdSimilarityThreshold` so borderline cases are rejected rather than double-registered.
+> **`registrationDuplicateThreshold`** (default `0.60`) — used only in `registrationOnly` mode. Intentionally lower than `faceIdSimilarityThreshold` so borderline cases are rejected rather than double-registered.
+
+> In `registrationOnly` and `verificationOnly` the session **fails** when the face could not be checked (model unavailable, no usable frame). Only `auto` succeeds with a null `faceId` in that case.
 
 > **`minEmbeddingQuality`** (default `0.50`) — embeddings below this quality score (L2 norm + variance check) are discarded before averaging. Prevents degenerate low-light or motion-blur crops from polluting the gallery.
 
@@ -398,7 +446,7 @@ service.dispose();
 
 > **Scope:** this setting only affects which detector supplies the face box + eye keypoints fed into the **identity/embedding pipeline** (`enableFaceId: true`). Liveness actions (blink, smile, head turns) always run on ML Kit, regardless of this setting — only ML Kit exposes the eye-open/smiling classification they need. Embedding and matching (FaceNet + gallery search) are identical either way; the backend choice never affects `FaceIdMode` behaviour or thresholds.
 >
-> **⚠️ Keep the backend consistent for a given person.** Each detector computes eye-alignment keypoints slightly differently, so the resulting embedding shifts a bit depending on which backend produced it — registering with one backend and verifying with a different one can push the cosine similarity below `faceIdSimilarityThreshold` and report `notFound`/"Face not recognized" even for the correct person, despite embedding/matching logic itself being identical. Pick one backend for your app (or per-deployment) and keep it fixed for the lifetime of a person's registration — don't let end users toggle it. The example app's 3-way selector is a **developer comparison tool**; if you test Register/Verify Face across multiple backends, re-register between switches.
+> **⚠️ Keep the backend consistent for a given person.** Each detector computes eye-alignment keypoints slightly differently, so the resulting embedding shifts a bit depending on which backend produced it — registering with one backend and verifying with a different one can push the cosine similarity below `faceIdSimilarityThreshold` and report `notFound`/"Face not matched" even for the correct person, despite embedding/matching logic itself being identical. Pick one backend for your app (or per-deployment) and keep it fixed for the lifetime of a person's registration — don't let end users toggle it. The example app's 3-way selector is a **developer comparison tool**; if you test Register/Verify Face across multiple backends, re-register between switches.
 
 ```dart
 enum FaceDetectorBackend { mlkit, yolov8, scrfd }
@@ -585,7 +633,7 @@ LivenessConfig({
 
   // Anti-spoof (heuristic, 9 signals)
   bool   enableAntiSpoof      = true,
-  double antiSpoofThreshold   = 0.45,
+  double antiSpoofThreshold   = 0.50,
 
   // Frame quality
   bool   enableBrightnessCheck = true,
@@ -600,14 +648,14 @@ LivenessConfig({
   double faceTooFarRatio   = 0.015,
   double faceTooCloseRatio = 0.70,
 
-  // Face Mesh (MediaPipe 468 landmarks)
+  // Face Mesh (MediaPipe 468 landmarks, Android only)
   bool   enableFaceMesh  = false,
 
   // Face Identity
   bool       enableFaceId                      = false,
   FaceIdMode faceIdMode                        = FaceIdMode.auto,
-  double     faceIdSimilarityThreshold         = 0.82,
-  double     registrationDuplicateThreshold    = 0.75,
+  double     faceIdSimilarityThreshold         = 0.70,
+  double     registrationDuplicateThreshold    = 0.60,
   double     minEmbeddingQuality               = 0.50,
   FaceDetectorBackend faceDetectorBackend      = FaceDetectorBackend.mlkit,
   String?    yoloModelUrl                      = null,
@@ -619,7 +667,7 @@ LivenessConfig({
   bool       enableBestFrontalCapture          = false,
   int        bestFrontalJpegQuality            = 85,
 
-  // TFLite anti-spoof (FaceAntiSpoofing, 3.9 MB — auto-download)
+  // TFLite anti-spoof (MiniFASNet-V2, 1.7 MB — auto-download)
   bool    enableTFLite            = false,
   String? tfliteModelPath         = null,
   String? tfliteModelUrl          = null,
@@ -649,7 +697,7 @@ LivenessConfig({
 | `targetFps` | `int` | `20` | Frame processing rate (1–30 fps) |
 | `faceDetectorPerformanceMode` | `FaceDetectorMode` | `accurate` | ML Kit precision/speed trade-off — `.accurate` tracks moderate off-angle turns better, `.fast` is lower-latency. See [Liveness Actions](#liveness-actions) |
 | `enableAntiSpoof` | `bool` | `true` | 9-signal composite heuristic |
-| `antiSpoofThreshold` | `double` | `0.45` | Minimum composite score to pass |
+| `antiSpoofThreshold` | `double` | `0.50` | Minimum composite score to pass |
 | `enableBrightnessCheck` | `bool` | `true` | Block too-dark or overexposed frames |
 | `brightnessMin` | `double` | `0.08` | BT.601 luminance below this = dark. 6-frame debounce |
 | `brightnessMax` | `double` | `0.95` | Luminance above this = overexposed. Same debounce |
@@ -659,11 +707,11 @@ LivenessConfig({
 | `duplicateFrameWindowSize` | `int` | `8` | Sliding window size |
 | `faceTooFarRatio` | `double` | `0.015` | Bbox area ratio below which = too far |
 | `faceTooCloseRatio` | `double` | `0.70` | Bbox area ratio above which = too close |
-| `enableFaceMesh` | `bool` | `false` | MediaPipe Face Mesh (468 3-D landmarks); exposes `liveMeshDepthScore` |
+| `enableFaceMesh` | `bool` | `false` | MediaPipe Face Mesh (468 3-D landmarks); exposes `liveMeshDepthScore`. Android only |
 | `enableFaceId` | `bool` | `false` | Persistent face identity via FaceNet TFLite |
 | `faceIdMode` | `FaceIdMode` | `auto` | `auto` · `registrationOnly` · `verificationOnly` |
-| `faceIdSimilarityThreshold` | `double` | `0.82` | Cosine similarity cutoff for matching (gallery best-of-5) |
-| `registrationDuplicateThreshold` | `double` | `0.75` | Duplicate block threshold for `registrationOnly` mode |
+| `faceIdSimilarityThreshold` | `double` | `0.70` | Cosine similarity cutoff for matching (gallery best-of-5) |
+| `registrationDuplicateThreshold` | `double` | `0.60` | Duplicate block threshold for `registrationOnly` mode |
 | `minEmbeddingQuality` | `double` | `0.50` | Discard embeddings below this quality score before averaging |
 | `faceDetectorBackend` | `FaceDetectorBackend` | `mlkit` | `mlkit` (reuse ML Kit landmarks, no extra cost), `yolov8`, or `scrfd` (second model, identity-eligible frames only) |
 | `yoloModelUrl` | `String?` | `null` | Override download URL for the YOLOv8n-face model. `null` = `YoloModelDownloader.bundledModelUrl` |
@@ -674,7 +722,7 @@ LivenessConfig({
 | `scrfdIouThreshold` | `double` | `0.45` | IoU threshold for SCRFD-2.5G-KPS non-max suppression |
 | `enableBestFrontalCapture` | `bool` | `false` | Auto-capture the most-frontal frame as an upright JPEG on success — see `LivenessResult.bestFrontalImageBytes` |
 | `bestFrontalJpegQuality` | `int` | `85` | JPEG quality (0–100) for the best-frontal capture |
-| `enableTFLite` | `bool` | `false` | FaceAntiSpoofing model (auto-downloads 3.9 MB, cached) |
+| `enableTFLite` | `bool` | `false` | MiniFASNet-V2 anti-spoof model (auto-downloads 1.7 MB, cached) |
 | `tfliteModelPath` | `String?` | `null` | Override: asset key or absolute path |
 | `tfliteModelUrl` | `String?` | `null` | Override: custom download URL |
 | `tfliteInputSize` | `int?` | `null` | Override: null = auto (256 for bundled model) |
@@ -726,7 +774,11 @@ actions: []
 
 ### Passive mode — `actions: []`
 
-An empty action list is valid: the session completes as soon as a stable, quality-passed, anti-spoof-passed frontal face is held for a short debounced window (~0.5s), instead of waiting for blink/turn/look/smile/mouth. Every other check still runs — brightness, blur, face geometry, the 9-signal anti-spoof heuristic — this removes the active gesture requirement only, not the liveness/spoof checks. Useful for lower-friction Face ID enrolment/login where an active challenge isn't needed. The step progress bar is automatically hidden for a 0-action session.
+An empty action list is valid: the session completes once 10 frames in a row pass every check (~0.5s), instead of waiting for blink/turn/look/smile/mouth. Every other check still runs — brightness, blur, face geometry, the 9-signal anti-spoof heuristic — this removes the active gesture requirement only, not the liveness/spoof checks. 
+
+Without a gesture, a photo is much harder to tell from a person. Turn on `enableTFLite` or `enableVideoReplayDetection` for passive sessions; if neither is on (and `enableAntiSpoof` is), the session also waits for one natural blink.
+
+Useful for lower-friction Face ID enrolment/login where an active challenge isn't needed. The step progress bar is automatically hidden for a 0-action session.
 
 ---
 
@@ -740,8 +792,8 @@ class LivenessResult {
   final bool   isRealHuman;
   final bool   spoofDetected;
   final bool   deepfakeDetected;        // true if TFLite score < tfliteDeepfakeThreshold
-  final double? tfliteScore;            // FaceAntiSpoofing real-face probability
-  final double? videoReplayScore;       // MiniFASNet real-face probability (min of 8 signals)
+  final double? tfliteScore;            // anti-spoof model's real-face probability (median)
+  final double? videoReplayScore;       // combined score of the 8 replay signals
   final bool   videoReplayDetected;     // true when videoReplayScore < videoReplayThreshold
   final String? failureReason;
   final int?   sessionDurationMs;
@@ -795,8 +847,8 @@ await controller.initialize();
 | `isSecondaryDetectorActive` | `bool` | True when a `yolov8`/`scrfd` backend is configured, loaded, and eligible to run this session |
 | `secondaryDetectorRunCount` | `int` | How many times the secondary backend has actually run and returned a result — live proof it's executing |
 | `lastSecondaryDetectionCount` | `int?` | Face count from the most recent secondary-detector run; `null` until the first run completes |
-| `lastTfliteScore` | `double?` | Latest FaceAntiSpoofing real-face probability |
-| `lastVideoReplayScore` | `double?` | Latest MiniFASNet raw real-face score |
+| `lastTfliteScore` | `double?` | Median real-face probability of the anti-spoof model so far |
+| `lastVideoReplayScore` | `double?` | Median real-face score of the replay model so far |
 | `liveHeuristicScore` | `double?` | S2 rolling brightness-variance score |
 | `liveLaplacianScore` | `double?` | S1 rolling Laplacian texture variance |
 | `liveHetScore` | `double?` | S3 motion heterogeneity CV² |
@@ -840,9 +892,11 @@ await controller.dispose();
 
 ## TFLite Integration (Optional)
 
-Both models auto-download on first use, run in **background isolates**, and are cached permanently.
+The model auto-downloads on first use, runs in a **background isolate**, and is cached permanently. With both options on it is still loaded and run only once.
 
-### FaceAntiSpoofing (3.9 MB)
+### Anti-spoof score — MiniFASNet-V2 (1.7 MB)
+
+Rejects the session when the model's median score is below the threshold.
 
 ```dart
 config: LivenessConfig(
@@ -851,7 +905,7 @@ config: LivenessConfig(
 )
 ```
 
-### MiniFASNet-V2 Video Replay (1.7 MB)
+### Video replay — MiniFASNet-V2 plus 7 other signals
 
 Enables the full 8-signal replay detection pipeline.
 
@@ -864,7 +918,7 @@ config: LivenessConfig(
 
 ```dart
 onSuccess: (result) {
-  print('Replay score : ${result.videoReplayScore}');    // min of 8 signals
+  print('Replay score : ${result.videoReplayScore}');    // combined score of the 8 signals
   print('Replay attack: ${result.videoReplayDetected}'); // true = rejected
 },
 onFailed: (reason) => print('Rejected: $reason'),
@@ -901,11 +955,10 @@ Camera stream (20 fps)
     │     S5  ReplayAnalyzer           (fingerprint + jitter + entropy + blink)
     │     S6  ScreenArtifactDetector   (specular + warmth + stability)
     │     S7  OpticalFlowAnalyzer      (32×32 block-MAD)
-    │     S8  FaceGeometryAnalyzer     (landmarks + depth + velocity)
+    │     S8  FaceGeometryAnalyzer     (eyes + landmark velocity)
     │
     ├─ TFLite inference (persistent background isolates)
-    │     S4  MiniFASNet-V2            (video replay model)
-    │         FaceAntiSpoofing         (deepfake model)
+    │     S4  MiniFASNet-V2            (anti-spoof + video replay)
     │         YoloFaceDetectorService  (identity-eligible frames only, faceDetectorBackend: yolov8)
     │         ScrfdFaceDetectorService (identity-eligible frames only, faceDetectorBackend: scrfd)
     │
@@ -1016,12 +1069,12 @@ config: LivenessConfig(
 
 | Threat | Mitigation |
 |--------|-----------|
-| Printed photo | Eye variance + geometry (AntiSpoofEngine) · Laplacian variance (S1) · Stasis detection (S7) · Flat-surface depth check (S8) |
+| Printed photo | Eye variance + geometry (AntiSpoofEngine) · Laplacian variance (S1) · Stasis detection (S7) · MiniFASNet-V2 (S4) |
 | Static image held to camera | FNV-1a duplicate-frame detection · Stasis (S7) · Landmark velocity (S8) |
 | Pre-recorded video replay | MiniFASNet-V2 (S4) · Perceptual fingerprint (S5) · Temporal stability (S6) · Rigid-motion flow (S7) |
 | Mobile/tablet screen replay | Specular highlights (S6) · Skin warmth (S6, iOS) · Screen backlight stability (S2, S6) · Angular micro-jitter (S5) |
 | Stabilised/compressed video | Laplacian variance (S1) · Motion jitter (S5) · Optical flow variance (S7) |
-| Deepfake / synthetic face | FaceAntiSpoofing TFLite (`enableTFLite: true`) |
+| Deepfake / synthetic face | MiniFASNet-V2 (`enableTFLite: true`) — trained on photos and screens, not on generated faces |
 | Looped video | FNV-1a frame hash · Perceptual fingerprint (S5) |
 | Predictable action sequence | Fisher-Yates shuffle per session |
 | Session replay | `sessionId` via `Random.secure()` |
@@ -1032,6 +1085,8 @@ config: LivenessConfig(
 ---
 
 ## Example App
+
+> **iOS from a clone of this repository:** keep the folder name `flutter_face_liveness`. Swift Package Manager identifies a local package by its folder name and fails with "identity doesn't match override's identity" otherwise. Apps that use the package from pub.dev are not affected.
 
 ```sh
 cd example
@@ -1055,7 +1110,9 @@ Two home-screen toggles apply to every preset:
 
 See [CHANGELOG.md](CHANGELOG.md) for full release history.
 
-Latest: **v3.7.1** — Fixed `onSuccess`/`onFailed` never firing when `enableBestFrontalCapture: true`.
+Latest: **v3.8.0** — Fixes Face ID, YOLOv8 and the anti-spoof models, which worked on the wrong part of the image on Android (**people must register again**); stricter login, enrolment and passive sessions; Android built-in Kotlin support, `compileSdk 36`, and support for the Swift Package Manager based ML Kit releases.
+
+Previous: **v3.7.1** — Fixed `onSuccess`/`onFailed` never firing when `enableBestFrontalCapture: true`.
 
 Previous: **v3.7.0** — `actions: []` now works for a passive, no-challenge Face ID session (hold-still completion, still gated by every quality/anti-spoof check); two new example-app presets (Register/Verify Face — No Actions); widened `yoloConfidenceThreshold`/`scrfdConfidenceThreshold`, `brightnessMin`/`brightnessMax`, and `sessionTimeoutMs` defaults to reduce occasional missed detections.
 

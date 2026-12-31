@@ -7,7 +7,7 @@ import 'dart:ui' show Rect, Offset;
 import 'package:flutter/foundation.dart';
 import 'package:tflite_flutter/tflite_flutter.dart';
 
-import 'face_preprocessor.dart';
+import '../ml/frame_sampler.dart';
 import 'scrfd_model_downloader.dart';
 
 /// One detected face from [ScrfdFaceDetectorService].
@@ -59,16 +59,16 @@ class _RunMsg {
     required this.imageData,
     required this.imageWidth,
     required this.imageHeight,
-    required this.isPrecomputedRgb,
-    required this.isIOS,
+    required this.format,
+    required this.rotation,
     required this.confidenceThreshold,
     required this.iouThreshold,
   });
   final int id;
   final TransferableTypedData imageData; // zero-copy transfer
   final int imageWidth, imageHeight;
-  final bool isPrecomputedRgb;
-  final bool isIOS;
+  final FramePixelFormat format;
+  final int rotation; // clockwise degrees that make the buffer upright
   final double confidenceThreshold;
   final double iouThreshold;
 }
@@ -85,6 +85,9 @@ class _ResultMsg {
   final List<double>? flatDetections;
   final String? error;
 }
+
+// Error marker for requests still pending when the service is disposed.
+const String _kDisposed = 'disposed';
 
 class _DisposeMsg {
   const _DisposeMsg();
@@ -104,19 +107,11 @@ class _StrideSpec {
   const _StrideSpec({
     required this.stride,
     required this.scoreIdx,
-    required this.scoreHasBatchDim,
     required this.bboxIdx,
-    required this.bboxHasBatchDim,
     required this.kpsIdx,
-    required this.kpsHasBatchDim,
   });
   final int stride;
   final int scoreIdx, bboxIdx, kpsIdx;
-  // Each output tensor's batch-dim-ness is tracked independently — a custom
-  // (non-bundled) ONNX→TFLite export could in principle mix `[1,N,C]` and
-  // `[N,C]` tensors across the 9 outputs, so this must not be collapsed into
-  // one shared flag (see load-time classification below).
-  final bool scoreHasBatchDim, bboxHasBatchDim, kpsHasBatchDim;
 }
 
 // ── Isolate worker ───────────────────────────────────────────────────────
@@ -155,11 +150,8 @@ void _scrfdWorker(_InitMsg init) {
     final scoreIdxs = <int>[];
     final bboxIdxs = <int>[];
     final kpsIdxs = <int>[];
-    // Tracked per tensor, not as one shared flag — see _StrideSpec doc comment.
-    final hasBatchDimByIdx = List<bool>.filled(outTensors.length, true);
     for (int i = 0; i < outTensors.length; i++) {
       final shape = outTensors[i].shape;
-      hasBatchDimByIdx[i] = shape.length == 3;
       final channels = shape.last;
       if (channels == 1) {
         scoreIdxs.add(i);
@@ -191,9 +183,9 @@ void _scrfdWorker(_InitMsg init) {
       3,
       (i) => _StrideSpec(
         stride: strides[i],
-        scoreIdx: scoreIdxs[i], scoreHasBatchDim: hasBatchDimByIdx[scoreIdxs[i]],
-        bboxIdx: bboxIdxs[i],   bboxHasBatchDim:  hasBatchDimByIdx[bboxIdxs[i]],
-        kpsIdx: kpsIdxs[i],     kpsHasBatchDim:   hasBatchDimByIdx[kpsIdxs[i]],
+        scoreIdx: scoreIdxs[i],
+        bboxIdx: bboxIdxs[i],  
+        kpsIdx: kpsIdxs[i],    
       ),
     );
 
@@ -213,9 +205,12 @@ void _scrfdWorker(_InitMsg init) {
     try {
       final bytes = msg.imageData.materialize().asUint8List();
       final flat = _runInference(
-        interp!, bytes, msg.imageWidth, msg.imageHeight,
-        isPrecomputedRgb: msg.isPrecomputedRgb,
-        isIOS: msg.isIOS,
+        interp!,
+        FrameSampler(
+          bytes: bytes,
+          bufferWidth: msg.imageWidth, bufferHeight: msg.imageHeight,
+          format: msg.format, rotation: msg.rotation,
+        ),
         inputSize: inputSize,
         inputIsNCHW: inputIsNCHW,
         strideSpecs: strideSpecs,
@@ -233,29 +228,14 @@ void _scrfdWorker(_InitMsg init) {
 
 List<double> _runInference(
   Interpreter interp,
-  Uint8List bytes,
-  int srcW,
-  int srcH, {
-  required bool isPrecomputedRgb,
-  required bool isIOS,
+  FrameSampler frame, {
   required int inputSize,
   required bool inputIsNCHW,
   required List<_StrideSpec> strideSpecs,
   required double confidenceThreshold,
   required double iouThreshold,
 }) {
-  (int, int, int) samplePixel(int x, int y) {
-    if (isPrecomputedRgb) {
-      final p = (y * srcW + x) * 3;
-      return (bytes[p], bytes[p + 1], bytes[p + 2]);
-    }
-    if (isIOS) {
-      final p = (y * srcW + x) * 4;
-      return (bytes[p + 2], bytes[p + 1], bytes[p]); // BGRA → RGB
-    }
-    final rgb = FacePreprocessor.yuv2rgbNv21(bytes, x, y, srcW, srcH);
-    return (rgb[0], rgb[1], rgb[2]);
-  }
+  final srcW = frame.width, srcH = frame.height;
 
   // ── Resize (preserve aspect ratio), top-left aligned, zero-padded ────────
   // Matches InsightFace's own SCRFD preprocessing exactly (no centering,
@@ -267,50 +247,34 @@ List<double> _runInference(
   final newW  = (srcW * scale).round();
   final newH  = (srcH * scale).round();
 
-  final grid = List.generate(
-    inputSize,
-    (y) => List.generate(inputSize, (x) {
-      if (x >= newW || y >= newH) {
-        const v = (0 - mean) / std;
-        return const [v, v, v];
+  final input = Float32List(inputSize * inputSize * 3)
+    ..fillRange(0, inputSize * inputSize * 3, (0 - mean) / std);
+  final plane = inputSize * inputSize;
+  for (int y = 0; y < newH; y++) {
+    final srcY = (y / scale).round();
+    for (int x = 0; x < newW; x++) {
+      final rgb = frame.rgbAt((x / scale).round(), srcY);
+      final i = y * inputSize + x;
+      for (int c = 0, shift = 16; c < 3; c++, shift -= 8) {
+        // NCHW stores one plane per channel, NHWC one triple per pixel.
+        input[inputIsNCHW ? c * plane + i : i * 3 + c] =
+            (((rgb >> shift) & 0xFF) - mean) / std;
       }
-      final srcX = (x / scale).round().clamp(0, srcW - 1);
-      final srcY = (y / scale).round().clamp(0, srcH - 1);
-      final (r, g, b) = samplePixel(srcX, srcY);
-      return [(r - mean) / std, (g - mean) / std, (b - mean) / std];
-    }),
-  );
-
-  final dynamic input = inputIsNCHW
-      ? [List.generate(3, (c) => List.generate(
-          inputSize, (y) => List.generate(inputSize, (x) => grid[y][x][c])))]
-      : [grid];
-
-  // ── Allocate + run all 9 output tensors in one call ──────────────────────
-  final outputs = <int, Object>{};
-  final buffers  = <int, dynamic>{};
-  for (final spec in strideSpecs) {
-    for (final idx in [spec.scoreIdx, spec.bboxIdx, spec.kpsIdx]) {
-      if (buffers.containsKey(idx)) continue;
-      final shape = interp.getOutputTensor(idx).shape;
-      final flatLen = shape.reduce((a, b) => a * b);
-      final buf = List.filled(flatLen, 0.0).reshape(shape);
-      buffers[idx] = buf;
-      outputs[idx] = buf;
     }
   }
-  interp.runForMultipleInputs([input], outputs);
 
-  double at(dynamic buf, int anchor, int ch, bool hasBatchDim) => hasBatchDim
-      ? (buf[0][anchor][ch] as num).toDouble()
-      : (buf[anchor][ch] as num).toDouble();
+  interp.getInputTensor(0).data = input.buffer.asUint8List();
+  interp.invoke();
+
+  Float32List outputOf(int idx) =>
+      interp.getOutputTensor(idx).data.buffer.asFloat32List();
 
   final detections = <ScrfdFaceDetection>[];
 
   for (final spec in strideSpecs) {
-    final scoreBuf = buffers[spec.scoreIdx];
-    final bboxBuf  = buffers[spec.bboxIdx];
-    final kpsBuf   = buffers[spec.kpsIdx];
+    final scoreBuf = outputOf(spec.scoreIdx);
+    final bboxBuf  = outputOf(spec.bboxIdx);
+    final kpsBuf   = outputOf(spec.kpsIdx);
     final stride   = spec.stride;
     final featSize = inputSize ~/ stride;
 
@@ -328,12 +292,12 @@ List<double> _runInference(
         final cy = (cellY * stride).toDouble();
 
         for (int a = 0; a < numAnchorsPerCell; a++) {
-          final score = at(scoreBuf, anchorIdx, 0, spec.scoreHasBatchDim);
+          final score = scoreBuf[anchorIdx];
           if (score >= confidenceThreshold) {
-            final l = at(bboxBuf, anchorIdx, 0, spec.bboxHasBatchDim) * stride;
-            final t = at(bboxBuf, anchorIdx, 1, spec.bboxHasBatchDim) * stride;
-            final r = at(bboxBuf, anchorIdx, 2, spec.bboxHasBatchDim) * stride;
-            final b = at(bboxBuf, anchorIdx, 3, spec.bboxHasBatchDim) * stride;
+            final l = bboxBuf[anchorIdx * 4 + 0] * stride;
+            final t = bboxBuf[anchorIdx * 4 + 1] * stride;
+            final r = bboxBuf[anchorIdx * 4 + 2] * stride;
+            final b = bboxBuf[anchorIdx * 4 + 3] * stride;
 
             final box = Rect.fromLTRB(
               (cx - l) / scale, (cy - t) / scale,
@@ -342,8 +306,8 @@ List<double> _runInference(
 
             if (box.width > 0 && box.height > 0) {
               Offset kp(int i) {
-                final dx = at(kpsBuf, anchorIdx, i * 2,     spec.kpsHasBatchDim) * stride;
-                final dy = at(kpsBuf, anchorIdx, i * 2 + 1, spec.kpsHasBatchDim) * stride;
+                final dx = kpsBuf[anchorIdx * 10 + i * 2] * stride;
+                final dy = kpsBuf[anchorIdx * 10 + i * 2 + 1] * stride;
                 return Offset((cx + dx) / scale, (cy + dy) / scale);
               }
 
@@ -483,7 +447,7 @@ class ScrfdFaceDetectorService {
       debugPrint('[ScrfdFaceDetectorService] Worker isolate ready — $modelPath');
     } catch (e) {
       _disposeWorker();
-      await ScrfdModelDownloader.clearCache();
+      await ScrfdModelDownloader.clearCache(modelUrl);
       throw Exception('[ScrfdFaceDetectorService] Load failed (cache cleared): $e');
     }
   }
@@ -491,17 +455,24 @@ class ScrfdFaceDetectorService {
   /// Detects faces in a raw camera frame (NV21 on Android, BGRA8888 on iOS —
   /// matching [RawFrameData]/[FacePreprocessor]'s existing contract).
   ///
+  /// Pass the camera's sensor orientation as [rotation] to detect on the
+  /// upright image; results are then in the same upright space ML Kit uses.
+  /// With the default 0 they are positions in the raw buffer. Ignored on iOS,
+  /// where frames are already upright.
+  ///
   /// Execution is fully off the caller's isolate — calling this never blocks
   /// camera-frame delivery.
   Future<List<ScrfdFaceDetection>> detectFromRawFrame({
     required Uint8List imageBytes,
     required int imageWidth,
     required int imageHeight,
+    int rotation = 0,
     double confidenceThreshold = 0.5,
     double iouThreshold = 0.45,
   }) => _run(
     imageBytes, imageWidth, imageHeight,
-    isPrecomputedRgb: false, isIOS: Platform.isIOS,
+    format: Platform.isIOS ? FramePixelFormat.bgra8888 : FramePixelFormat.nv21,
+    rotation: Platform.isIOS ? 0 : rotation,
     confidenceThreshold: confidenceThreshold, iouThreshold: iouThreshold,
   );
 
@@ -518,14 +489,14 @@ class ScrfdFaceDetectorService {
     double iouThreshold = 0.45,
   }) => _run(
     rgbBytes, width, height,
-    isPrecomputedRgb: true, isIOS: false,
+    format: FramePixelFormat.rgb888, rotation: 0,
     confidenceThreshold: confidenceThreshold, iouThreshold: iouThreshold,
   );
 
   Future<List<ScrfdFaceDetection>> _run(
     Uint8List bytes, int width, int height, {
-    required bool isPrecomputedRgb,
-    required bool isIOS,
+    required FramePixelFormat format,
+    required int rotation,
     required double confidenceThreshold,
     required double iouThreshold,
   }) async {
@@ -542,7 +513,7 @@ class ScrfdFaceDetectorService {
         id: id,
         imageData: TransferableTypedData.fromList([bytes]),
         imageWidth: width, imageHeight: height,
-        isPrecomputedRgb: isPrecomputedRgb, isIOS: isIOS,
+        format: format, rotation: rotation,
         confidenceThreshold: confidenceThreshold, iouThreshold: iouThreshold,
       ));
 
@@ -554,6 +525,7 @@ class ScrfdFaceDetectorService {
         },
       );
 
+      if (result.error == _kDisposed) return const [];
       if (result.error != null) {
         debugPrint('[ScrfdFaceDetectorService] Inference error: ${result.error}');
         return const [];
@@ -591,8 +563,8 @@ class ScrfdFaceDetectorService {
     _workerPort = null;
     _mainPort   = null;
     _isLoaded   = false;
-    for (final c in _pending.values) {
-      if (!c.isCompleted) c.completeError(StateError('ScrfdFaceDetectorService disposed'));
+    for (final e in _pending.entries) {
+      if (!e.value.isCompleted) e.value.complete(_ResultMsg(e.key, error: _kDisposed));
     }
     _pending.clear();
   }

@@ -130,14 +130,6 @@ class FaceCaptureService {
     // to upright once, up front, so everything downstream agrees.
     final decoded = img.bakeOrientation(rawDecoded);
 
-    List<int> samplePixel(int x, int y) {
-      final p = decoded.getPixel(
-        x.clamp(0, decoded.width - 1),
-        y.clamp(0, decoded.height - 1),
-      );
-      return [p.r.toInt(), p.g.toInt(), p.b.toInt()];
-    }
-
     // ── Detect ──────────────────────────────────────────────────────────
     Rect? bbox;
     double? leftEyeX, leftEyeY, rightEyeX, rightEyeY;
@@ -231,11 +223,11 @@ class FaceCaptureService {
     }
 
     // ── Align + embed ───────────────────────────────────────────────────
-    final embedding = await _faceIdentity.computeEmbeddingFromRgb(
+    final embedding = await _faceIdentity.computeEmbeddingFromRgbBytes(
+      rgbBytes: decoded.getBytes(order: img.ChannelOrder.rgb),
       imageWidth: decoded.width,
       imageHeight: decoded.height,
       faceBoundingBox: bbox,
-      samplePixel: samplePixel,
       leftEyeX: leftEyeX, leftEyeY: leftEyeY,
       rightEyeX: rightEyeX, rightEyeY: rightEyeY,
     );

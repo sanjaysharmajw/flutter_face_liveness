@@ -5,6 +5,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../ml/frame_sampler.dart';
 import 'face_embedding_model.dart';
 import 'face_preprocessor.dart';
 
@@ -76,15 +77,15 @@ class FaceMatchResult {
 /// Persistent face-identity service.
 ///
 /// Stores a gallery of up to [maxEmbeddingsPerFace] L2-normalised embeddings
-/// per face, encrypted with a per-installation XOR key. Matching uses the
+/// per face, obfuscated with a per-installation XOR key. Matching uses the
 /// maximum cosine similarity across all stored embeddings for a face, which
 /// handles within-class variance across sessions.
 ///
 /// Enable via [LivenessConfig.enableFaceId].
 class FaceIdentityService {
   FaceIdentityService({
-    this.similarityThreshold        = 0.82,
-    this.registrationDuplicateThreshold = 0.75,
+    this.similarityThreshold        = 0.70,
+    this.registrationDuplicateThreshold = 0.60,
     this.minEmbeddingQuality        = 0.50,
     this.mode                       = FaceIdMode.auto,
     this.maxEmbeddingsPerFace       = 5,
@@ -92,12 +93,13 @@ class FaceIdentityService {
 
   /// Minimum cosine similarity to consider two embeddings the same face.
   /// Used for matching in [FaceIdMode.auto] and [FaceIdMode.verificationOnly].
-  /// Default 0.82 — calibrated against MobileFaceNet gallery approach.
+  /// Default 0.70. On 600 public photos of 150 people, single upright crops
+  /// of different people reached it in about 0.01% of comparisons.
   final double similarityThreshold;
 
   /// Similarity at or above which a registration attempt is rejected as a
   /// duplicate in [FaceIdMode.registrationOnly].
-  /// Default 0.75 — intentionally lower than [similarityThreshold] to be
+  /// Default 0.60 — intentionally lower than [similarityThreshold] to be
   /// conservative: better to block a borderline registration than to allow
   /// a duplicate entry.
   final double registrationDuplicateThreshold;
@@ -121,7 +123,11 @@ class FaceIdentityService {
   Uint8List? _encKey;
 
   // Storage keys
-  static const _kPrefsKey    = 'ffl_known_faces_v4'; // encrypted gallery
+  // v5: upright crops. On Android, v4 embeddings came from upside-down, often
+  // off-centre crops and cannot be compared with new ones, so they are deleted
+  // and people register again.
+  static const _kPrefsKey       = 'ffl_known_faces_v5'; // obfuscated gallery
+  static const _kLegacyPrefsKey = 'ffl_known_faces_v4';
   static const _kEncKeyPrefs = 'ffl_enc_key_v1';     // device encryption key
 
   bool get isReady => _model.isLoaded;
@@ -178,9 +184,8 @@ class FaceIdentityService {
   /// camera-frame path. Shares the same loaded [FaceEmbeddingModel], so no
   /// extra model memory is used when both capture routes are active.
   ///
-  /// [samplePixel] returns `(r, g, b)` for a source pixel in the decoded
-  /// image — supply this from whatever RGB representation the caller decoded
-  /// the captured photo into.
+  /// [samplePixel] returns `(r, g, b)` for a source pixel in the decoded,
+  /// upright image.
   Future<List<double>?> computeEmbeddingFromRgb({
     required int imageWidth,
     required int imageHeight,
@@ -192,9 +197,42 @@ class FaceIdentityService {
     double? rightEyeY,
   }) async {
     if (!isReady) return null;
-    final input = FacePreprocessor.prepareFromRgb(
-      width: imageWidth, height: imageHeight,
-      bbox: faceBoundingBox, samplePixel: samplePixel,
+    final rgb = Uint8List(imageWidth * imageHeight * 3);
+    int i = 0;
+    for (int y = 0; y < imageHeight; y++) {
+      for (int x = 0; x < imageWidth; x++) {
+        final p = samplePixel(x, y);
+        rgb[i++] = p[0];
+        rgb[i++] = p[1];
+        rgb[i++] = p[2];
+      }
+    }
+    return computeEmbeddingFromRgbBytes(
+      rgbBytes: rgb, imageWidth: imageWidth, imageHeight: imageHeight,
+      faceBoundingBox: faceBoundingBox,
+      leftEyeX: leftEyeX, leftEyeY: leftEyeY,
+      rightEyeX: rightEyeX, rightEyeY: rightEyeY,
+    );
+  }
+
+  /// Same as [computeEmbeddingFromRgb] for tightly-packed RGB triples.
+  Future<List<double>?> computeEmbeddingFromRgbBytes({
+    required Uint8List rgbBytes,
+    required int imageWidth,
+    required int imageHeight,
+    required Rect faceBoundingBox,
+    double? leftEyeX,
+    double? leftEyeY,
+    double? rightEyeX,
+    double? rightEyeY,
+  }) async {
+    if (!isReady) return null;
+    final input = FacePreprocessor.prepareFromSampler(
+      FrameSampler(
+        bytes: rgbBytes, bufferWidth: imageWidth, bufferHeight: imageHeight,
+        format: FramePixelFormat.rgb888,
+      ),
+      bbox: faceBoundingBox,
       leftEyeX: leftEyeX, leftEyeY: leftEyeY,
       rightEyeX: rightEyeX, rightEyeY: rightEyeY,
     );
@@ -218,9 +256,10 @@ class FaceIdentityService {
         .where((e) => embeddingQuality(e) >= minEmbeddingQuality)
         .toList();
 
-    final toUse = good.isNotEmpty ? good : embeddings;
     debugPrint('[FaceId] embeddings=${embeddings.length}  '
-        'passed_quality=${good.length}  using=${toUse.length}');
+        'passed_quality=${good.length}');
+    if (good.isEmpty) return null;
+    final toUse = good;
 
     List<double> averaged;
     if (toUse.length == 1) {
@@ -453,6 +492,11 @@ class FaceIdentityService {
     try {
       await _ensureEncKey();
       final prefs = await SharedPreferences.getInstance();
+      if (prefs.containsKey(_kLegacyPrefsKey)) {
+        await prefs.remove(_kLegacyPrefsKey);
+        debugPrint('[FaceIdentityService] Removed faces saved before v3.8.0 — '
+            'they must be registered again');
+      }
       final json  = prefs.getString(_kPrefsKey);
       if (json == null) return;
       final Map<String, dynamic> decoded = jsonDecode(json);
@@ -489,8 +533,8 @@ class FaceIdentityService {
   // The XOR key is 64 random bytes stored in SharedPreferences on first run.
   // Each Float32 embedding (128 values × 4 bytes = 512 bytes) is XOR-ed with
   // the repeating key then base64-encoded before being written to the gallery
-  // JSON. This prevents embeddings from being trivially readable in plain text
-  // from app storage without adding any external dependencies.
+  // JSON. This is obfuscation, not strong encryption: the key is stored next
+  // to the data, so anyone who can read the app's storage can undo it.
 
   Future<void> _ensureEncKey() async {
     if (_encKey != null) return;

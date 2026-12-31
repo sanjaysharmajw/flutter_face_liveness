@@ -10,6 +10,7 @@ import '../models/face_data.dart';
 import '../models/face_mesh_data.dart';
 import '../models/frame_quality.dart';
 import 'frame_processor.dart';
+import 'frame_sampler.dart';
 
 /// Raw frame metadata forwarded to FaceIdentityService when enableFaceId is on.
 ///
@@ -26,6 +27,16 @@ class RawFrameData {
   final int imageWidth;
   final int imageHeight;
   final int sensorOrientation;
+
+  /// Reads this frame in the upright space ML Kit reports coordinates in.
+  /// iOS frames are already upright; Android's follow the sensor.
+  FrameSampler get sampler => FrameSampler(
+        bytes: imageBytes,
+        bufferWidth: imageWidth,
+        bufferHeight: imageHeight,
+        format: Platform.isIOS ? FramePixelFormat.bgra8888 : FramePixelFormat.nv21,
+        rotation: Platform.isIOS ? 0 : sensorOrientation,
+      );
 }
 
 /// Result bundle returned per camera frame.
@@ -81,7 +92,8 @@ class FaceDetectorService {
         performanceMode: performanceMode,
       ),
     );
-    if (enableFaceMesh) {
+    // ML Kit's face mesh exists on Android only.
+    if (enableFaceMesh && Platform.isAndroid) {
       // FaceMeshDetectorOptions is an enum — .faceMesh gives 468 3-D points.
       _meshDetector = FaceMeshDetector(option: FaceMeshDetectorOptions.faceMesh);
     }
@@ -129,7 +141,12 @@ class FaceDetectorService {
       }
 
       final faces = await _detector.processImage(inputImage);
-      final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+      // Face coordinates are in the upright image, so its size is needed too.
+      final swapped = !Platform.isIOS &&
+          (sensorOrientation == 90 || sensorOrientation == 270);
+      final imageSize = swapped
+          ? Size(image.height.toDouble(), image.width.toDouble())
+          : Size(image.width.toDouble(), image.height.toDouble());
       final faceData = faces
           .map((f) => FaceData.fromFace(f, imageSize))
           .toList();
@@ -162,7 +179,8 @@ class FaceDetectorService {
       final rawFrame = captureRawFrame
           ? RawFrameData(
               imageBytes: Platform.isIOS
-                  ? image.planes[0].bytes   // original BGRA8888 from iOS camera
+                  ? packedBgra(image.planes[0].bytes, image.width, image.height,
+                      image.planes[0].bytesPerRow)
                   : processed.nv21Bytes,    // NV21 converted by FrameProcessor
               imageWidth:        image.width,
               imageHeight:       image.height,
@@ -225,4 +243,17 @@ class FaceDetectorService {
       await _meshDetector?.close();
     }
   }
+}
+
+/// BGRA rows without the padding iOS may add at the end of each one.
+/// Returns [bytes] itself when there is none.
+@visibleForTesting
+Uint8List packedBgra(Uint8List bytes, int width, int height, int bytesPerRow) {
+  final row = width * 4;
+  if (bytesPerRow == row) return bytes;
+  final out = Uint8List(row * height);
+  for (int y = 0; y < height; y++) {
+    out.setRange(y * row, (y + 1) * row, bytes, y * bytesPerRow);
+  }
+  return out;
 }

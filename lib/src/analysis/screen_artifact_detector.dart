@@ -148,40 +148,16 @@ class ScreenArtifactDetector {
   // ── Android – NV21 ─────────────────────────────────────────────────────────
 
   void _processAndroid(RawFrameData frame, ({double left, double top, double right, double bottom}) bbox) {
-    final bytes = frame.imageBytes;
-    final iw    = frame.imageWidth;
-    final ih    = frame.imageHeight;
-
-    late double nl, nt, nr, nb;
-    switch (frame.sensorOrientation) {
-      case 270:
-        nl = bbox.top;              nt = ih - 1 - bbox.right;
-        nr = bbox.bottom;           nb = ih - 1 - bbox.left;
-      case 90:
-        nl = iw - 1 - bbox.bottom;  nt = bbox.left;
-        nr = iw - 1 - bbox.top;     nb = bbox.right;
-      case 180:
-        nl = iw - 1 - bbox.right;   nt = ih - 1 - bbox.bottom;
-        nr = iw - 1 - bbox.left;    nb = ih - 1 - bbox.top;
-      default:
-        nl = bbox.left;  nt = bbox.top;
-        nr = bbox.right; nb = bbox.bottom;
-    }
-
-    final x0 = nl.toInt().clamp(0, iw - 1);
-    final y0 = nt.toInt().clamp(0, ih - 1);
-    final x1 = nr.toInt().clamp(0, iw);
-    final y1 = nb.toInt().clamp(0, ih);
+    final sampler = frame.sampler;
+    final box = sampler.bufferBox(bbox.left, bbox.top, bbox.right, bbox.bottom);
 
     int    n         = 0;
     int    speculars = 0;
     double lumaSum   = 0.0;
 
-    for (int y = y0; y < y1; y += _sampleStep) {
-      for (int x = x0; x < x1; x += _sampleStep) {
-        final idx = y * iw + x;
-        if (idx >= iw * ih) continue;
-        final luma = bytes[idx] & 0xFF;
+    for (int y = box.top; y < box.bottom; y += _sampleStep) {
+      for (int x = box.left; x < box.right; x += _sampleStep) {
+        final luma = sampler.lumaAt(x, y);
         lumaSum += luma;
         if (luma > _specularThresh) speculars++;
         n++;

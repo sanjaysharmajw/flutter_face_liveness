@@ -27,17 +27,22 @@ class LivenessEngine extends ChangeNotifier {
     this.onAllActionsCompleted,
     this.onStatusChanged,
   })  : _config = config,
-        _cameraValidator = CameraValidator(config) {
+        _cameraValidator = CameraValidator(config),
+        _humanValidator  = HumanValidator(threshold: config.antiSpoofThreshold),
+        _frameHasher     = FrameHasher(
+          windowSize: math.max(2, config.duplicateFrameWindowSize),
+          maxDuplicates: math.max(2, config.duplicateFrameWindowSize),
+        ) {
     _buildActionSequence(requiredActions);
   }
 
   final LivenessConfig _config;
   final CameraValidator _cameraValidator;
 
-  final HumanValidator _humanValidator         = HumanValidator();
+  final HumanValidator _humanValidator;
   final BlinkDetector _blinkDetector           = BlinkDetector();
   final HeadMovementDetector _headDetector     = HeadMovementDetector();
-  final FrameHasher _frameHasher   = FrameHasher();
+  final FrameHasher _frameHasher;
   final SessionManager _session    = SessionManager();
 
   List<LivenessAction> _sequence = [];
@@ -46,6 +51,7 @@ class LivenessEngine extends ChangeNotifier {
   int _consecutiveNoFaceFrames    = 0;
   int _consecutiveBadLightFrames  = 0;
   int _consecutivePassiveFrames   = 0;
+  bool _passiveBlinkSeen          = false;
   double _lastConfidenceScore     = 0.0;
   bool _isComplete                = false;
 
@@ -59,6 +65,11 @@ class LivenessEngine extends ChangeNotifier {
   // doesn't fire early, and so LivenessController's frontal-frame collection
   // gets a few frames to average for Face ID before the session ends.
   static const int _passiveCompletionFrameCount = 10;
+
+  // The heuristics alone accept a hand-held photo, so passive mode also waits
+  // for one natural blink unless an anti-spoof model is judging the session.
+  bool get _passiveNeedsBlink => _config.enableAntiSpoof &&
+      !_config.enableTFLite && !_config.enableVideoReplayDetection;
 
   final void Function(LivenessAction action)?   onActionCompleted;
   final void Function(LivenessResult result)?   onAllActionsCompleted;
@@ -88,6 +99,10 @@ class LivenessEngine extends ChangeNotifier {
     _session.incrementFrame();
 
     if (_checkTimeout()) return;
+
+    // Any frame that fails a check below ends the passive-mode streak.
+    final passiveStreak = _consecutivePassiveFrames;
+    _consecutivePassiveFrames = 0;
 
     // ── Duplicate / static-image detection ─────────────────────────────────
     if (_config.enableDuplicateFrameDetection && quality != null) {
@@ -165,8 +180,10 @@ class LivenessEngine extends ChangeNotifier {
       // the start — any normal "all actions completed" path already sets
       // _isComplete = true in _processAction() before processFrame() could
       // reach this line again (see the early `if (_isComplete) return;`).
-      _consecutivePassiveFrames++;
-      if (_consecutivePassiveFrames >= _passiveCompletionFrameCount) {
+      _consecutivePassiveFrames = passiveStreak + 1;
+      if (_blinkDetector.process(face, meshData: meshData)) _passiveBlinkSeen = true;
+      if (_consecutivePassiveFrames >= _passiveCompletionFrameCount &&
+          (_passiveBlinkSeen || !_passiveNeedsBlink)) {
         _complete();
       } else {
         _setStatus(DetectionStatus.ready);
@@ -327,6 +344,7 @@ class LivenessEngine extends ChangeNotifier {
     _consecutiveNoFaceFrames   = 0;
     _consecutiveBadLightFrames = 0;
     _consecutivePassiveFrames  = 0;
+    _passiveBlinkSeen          = false;
     _lastConfidenceScore = 0.0;
     _mouthBaseline.clear();
     _mouthOpenConsecutive = 0;

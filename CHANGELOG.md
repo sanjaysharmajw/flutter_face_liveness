@@ -1,3 +1,52 @@
+## 3.8.0
+
+### Breaking: people must register their face again
+
+On Android, the face crop sent to the Face ID model was rotated by 180° and, unless the face was in the middle of the picture, taken from the wrong place. Embeddings saved by earlier versions cannot be compared with correct ones, so they are deleted when Face ID is first used after the update.
+
+### Bug fixes
+
+- **Registered people were often not recognised (Android)** — caused by the wrong crop above. The same mistake affected the anti-spoof models, the replay signals and `bestFrontalImageBytes`, which came out upside down.
+- **YOLOv8 backend never found a face** — the model reports positions as fractions of the image, which were read as pixels. YOLOv8 and SCRFD also prepare images much faster, so they check several frames per session instead of one.
+- **Anti-spoof models gave nearly the same score for every face** — MiniFASNet-V2 now gets the input format it was trained on. The FaceAntiSpoofing model used by `enableTFLite` could not tell real from fake in our tests and is replaced by MiniFASNet-V2. Custom models are not affected.
+- **Face ID ran before the attack checks** — a session flagged as replay or deepfake can no longer match or register a face.
+- **`verificationOnly` and `registrationOnly` could succeed without checking the face** — they now fail when the model is unavailable or no usable frame was captured.
+- **`antiSpoofThreshold` and `duplicateFrameWindowSize` had no effect** — both are now applied. The default of `antiSpoofThreshold` is `0.50`, the value that was used before.
+- **A photo could pass passive mode** — the 10 good frames must now really be consecutive, completely static input is rejected, and a natural blink is needed when neither `enableTFLite` nor `enableVideoReplayDetection` is on.
+- **Small changes in eye openness counted as a blink** — the eyes must now clearly close.
+- **"Center your face" appeared for well-centred faces (Android)** — the image size was read sideways.
+- **The success overlay appeared before the result was known**, even when the session then failed.
+- **Retry after a camera error** left the error on screen, and closing the screen while models were loading leaked them or threw an error.
+- **Interrupted model downloads** could leave a broken file in the cache. Downloads are now checked by size and SHA-256 and stop after 30 seconds without data. A custom model URL no longer reuses the file of another model.
+- **UI** — the detector badge no longer covers the status pill, and the step label shows the current step ("Step 2 of 2") instead of the number of finished steps.
+- `enableFaceMesh` is ignored on iOS, where ML Kit does not offer it.
+- iOS frames with padded rows are read correctly.
+- Example app: Android release builds failed in R8; iOS lacked a shared scheme and a complete `AppFrameworkInfo.plist`.
+
+### Changed defaults
+
+- `faceIdSimilarityThreshold` `0.82` → `0.70` and `registrationDuplicateThreshold` `0.75` → `0.60`. If you set your own values, choose them again: correct crops give different similarities.
+
+### Build compatibility
+
+- **Android: migrated to built-in Kotlin** — the plugin no longer applies the Kotlin Gradle Plugin (KGP), which Flutter warns will become a build failure.
+- **Android: `compileSdk` raised from 34 to 36** — fixes `checkDebugAarMetadata` failing on AGP 9 because the ML Kit and `tflite_flutter` dependencies require API 36. Apps can remove any `compileSdk` override they added for this plugin.
+- **ML Kit constraints widened** — `google_mlkit_face_detection` `>=0.15.1 <2.0.0` and `google_mlkit_face_mesh_detection` `>=0.6.1 <0.8.0`, which allows the Swift Package Manager based 1.0.x / 0.7.x releases. Those releases have no podspec: apps that disable Swift Package Manager should pin `google_mlkit_face_detection: ^0.15.1`.
+- **iOS: added the `FlutterFramework` dependency to `Package.swift`**, as current Flutter versions require.
+
+### Minimum versions
+
+- Flutter 3.44.0 / Dart 3.12.0 (previously declared as 3.10.0 / 3.0.0, although the ML Kit dependencies already required 3.44.0).
+- iOS 15.0 (previously declared as 13.0, although ML Kit already required 15.5). With `google_mlkit_face_detection` 0.15.x the minimum is still 15.5.
+
+### Known limitations
+
+- The replay and anti-spoof checks have been tested with sample photos, not with a broad range of people and devices. Test the thresholds with your own users.
+- Embeddings are obfuscated, not strongly encrypted: the key is stored next to them.
+- If the anti-spoof model cannot be loaded, the session continues without it and `tfliteScore` is null.
+- With AGP 9, `tflite_flutter` can fail with "Inconsistent JVM Target Compatibility". The README has a Gradle setting for your app that fixes it.
+- `tflite_flutter` does not support Swift Package Manager yet, so iOS builds still need CocoaPods for it and show Flutter's warning.
+
 ## 3.7.1
 
 ### Bug Fixes

@@ -253,24 +253,6 @@ class _FlutterFaceLivenessState extends State<FlutterFaceLiveness>
           child: Center(child: StatusIndicatorWidget(status: ctrl.status)),
         ),
 
-        // Secondary-detector badge (top right) — live proof that
-        // faceDetectorBackend: yolov8/scrfd is actually running, since its
-        // result never reaches the face overlay above (that always reflects
-        // ML Kit, which drives liveness actions regardless of this setting).
-        if (ctrl.isSecondaryDetectorActive)
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 14,
-            right: 14,
-            child: _SecondaryDetectorBadge(
-              backendLabel: widget.config.faceDetectorBackend == FaceDetectorBackend.yolov8
-                  ? 'YOLOv8n-face'
-                  : 'SCRFD-2.5G-KPS',
-              runCount: ctrl.secondaryDetectorRunCount,
-              lastDetectionCount: ctrl.lastSecondaryDetectionCount,
-              isDark: _isDark,
-            ),
-          ),
-
         // Step indicator (below oval)
         Positioned(
           top: MediaQuery.of(context).padding.top + 56,
@@ -285,47 +267,44 @@ class _FlutterFaceLivenessState extends State<FlutterFaceLiveness>
           ),
         ),
 
-        // Instructions panel (bottom)
+        // Bottom stack: warning, detector badge and instructions share one
+        // column so they can never cover each other.
         Positioned(
           bottom: MediaQuery.of(context).padding.bottom + 24,
           left: 0,
           right: 0,
-          child: LivenessInstructionsWidget(
-            status: ctrl.status,
-            currentAction: ctrl.currentAction,
-            progress: ctrl.progress,
-            totalActions: ctrl.totalActions,
-            completedCount: ctrl.completedCount,
-            isDark: _isDark,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (ctrl.tfliteWarning != null) ...[
+                _warningBanner(ctrl.tfliteWarning!),
+                const SizedBox(height: 8),
+              ],
+              // Live proof that faceDetectorBackend: yolov8/scrfd is running:
+              // its result never reaches the face overlay, which always
+              // reflects ML Kit.
+              if (ctrl.isSecondaryDetectorActive) ...[
+                _SecondaryDetectorBadge(
+                  backendLabel: widget.config.faceDetectorBackend == FaceDetectorBackend.yolov8
+                      ? 'YOLOv8n-face'
+                      : 'SCRFD-2.5G-KPS',
+                  runCount: ctrl.secondaryDetectorRunCount,
+                  lastDetectionCount: ctrl.lastSecondaryDetectionCount,
+                  isDark: _isDark,
+                ),
+                const SizedBox(height: 8),
+              ],
+              LivenessInstructionsWidget(
+                status: ctrl.status,
+                currentAction: ctrl.currentAction,
+                progress: ctrl.progress,
+                totalActions: ctrl.totalActions,
+                completedCount: ctrl.completedCount,
+                isDark: _isDark,
+              ),
+            ],
           ),
         ),
-
-        // TFLite warning banner
-        if (ctrl.tfliteWarning != null)
-          Positioned(
-            bottom: MediaQuery.of(context).padding.bottom + 130,
-            left: 16,
-            right: 16,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: const Color(0xFFEF4444).withValues(alpha: 0.92),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 16),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      ctrl.tfliteWarning!,
-                      style: const TextStyle(color: Colors.white, fontSize: 11),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
 
         // Debug overlay
         if (widget.config.showDebugOverlay || widget.showDebugInfo)
@@ -334,6 +313,29 @@ class _FlutterFaceLivenessState extends State<FlutterFaceLiveness>
         // Success overlay
         if (ctrl.status == DetectionStatus.completed) _successOverlay(),
       ],
+    );
+  }
+
+  Widget _warningBanner(String message) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFEF4444).withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: const TextStyle(color: Colors.white, fontSize: 11),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

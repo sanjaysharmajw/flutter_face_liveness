@@ -25,7 +25,9 @@ import '../models/face_data.dart';
 ///        A flat surface (printed photo / screen) stays at constant width
 ///        regardless of yaw because it has no true depth.
 ///        Metric: Pearson correlation between observed face width and cos(yaw)
-///        over the history window.  High positive correlation → real 3-D face.
+///        over the history window. Diagnostic only and not part of the combined
+///        score: a turned photo narrows just the same way, and ML Kit's box
+///        does not follow the cosine for real faces.
 ///
 ///   S4 – Nose landmark velocity naturalness (requires landmarks)
 ///        Real facial micro-tremors produce small continuous displacements.
@@ -33,7 +35,7 @@ import '../models/face_data.dart';
 ///        A looped video has periodic large displacements.
 ///        Score 1.0 = natural tremor present. Score 0.0 = no motion.
 ///
-/// Combined score: weighted mean of available signals.
+/// Combined score: weighted mean of the available S1, S2 and S4.
 /// Returns null until sufficient frames are accumulated.
 class FaceGeometryAnalyzer {
   static const int    _historySize    = 30;
@@ -69,10 +71,8 @@ class FaceGeometryAnalyzer {
     if (s == null) return null;
     double sum = s * 0.25, wt = 0.25;
     final e = _eyeRatioScore;
-    final d = _depthScore;
     final v = _velocityScore;
     if (e != null) { sum += e * 0.25; wt += 0.25; }
-    if (d != null) { sum += d * 0.30; wt += 0.30; }
     if (v != null) { sum += v * 0.20; wt += 0.20; }
     return (sum / wt).clamp(0.0, 1.0);
   }

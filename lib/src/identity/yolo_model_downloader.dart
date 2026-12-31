@@ -1,8 +1,4 @@
-import 'dart:io';
-
-import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
+import '../ml/model_file_store.dart';
 
 /// Downloads and caches the YOLOv8n-face TFLite model on first use.
 ///
@@ -36,80 +32,32 @@ class YoloModelDownloader {
     this.onProgress,
   }) : modelUrl = modelUrl ?? bundledModelUrl;
 
+  static const _store = ModelFileStore(
+    tag: 'YoloModelDownloader',
+    fileName: _modelFileName,
+    bundledUrl: bundledModelUrl,
+    minValidBytes: _minValidBytes,
+    bundledSha256: '85a19457127249bb7f2a0875ff344b9dc6021a2a371e14c77d4c0e5f22f7ed54',
+    bundledBytes: 12662889,
+  );
+
   /// Returns the absolute filesystem path to the cached model, downloading it
   /// first if it is missing or corrupted.
   ///
   /// Throws [YoloModelDownloadException] when both primary and fallback fail.
   Future<String> ensureModel() async {
-    final dir  = await getApplicationDocumentsDirectory();
-    final path = '${dir.path}/$_modelFileName';
-    final file = File(path);
-
-    if (await _isValid(file)) {
-      debugPrint('[YoloModelDownloader] Using cached model at $path');
-      return path;
-    }
-
-    debugPrint('[YoloModelDownloader] Downloading YOLOv8n-face model…');
-    await _download(modelUrl, file);
-
-    if (!await _isValid(file) && fallbackUrl != null) {
-      debugPrint('[YoloModelDownloader] Primary download incomplete, trying fallback…');
-      await _download(fallbackUrl!, file);
-    }
-
-    if (!await _isValid(file)) {
-      throw YoloModelDownloadException(
-        'Failed to download the YOLOv8n-face model.\n'
-        'Primary URL: $modelUrl\n'
-        'Check your internet connection, or that the release asset exists.',
-      );
-    }
-
-    debugPrint('[YoloModelDownloader] Model ready: $path');
-    return path;
+    final path = await _store.ensure(modelUrl, fallbackUrl: fallbackUrl, onProgress: onProgress);
+    if (path != null) return path;
+    throw YoloModelDownloadException(
+      'Failed to download the YOLOv8n-face model.\n'
+      'Primary URL: $modelUrl\n'
+      'Check your internet connection, or that the release asset exists.',
+    );
   }
 
-  Future<bool> _isValid(File file) async {
-    if (!await file.exists()) return false;
-    return await file.length() >= _minValidBytes;
-  }
-
-  Future<void> _download(String url, File dest) async {
-    try {
-      final request  = http.Request('GET', Uri.parse(url));
-      final response = await http.Client().send(request);
-
-      if (response.statusCode != 200) {
-        debugPrint('[YoloModelDownloader] HTTP ${response.statusCode} from $url');
-        return;
-      }
-
-      final total    = response.contentLength ?? 0;
-      int   received = 0;
-      final sink     = dest.openWrite();
-
-      await for (final chunk in response.stream) {
-        sink.add(chunk);
-        received += chunk.length;
-        if (total > 0) onProgress?.call(received / total);
-      }
-      await sink.flush();
-      await sink.close();
-      onProgress?.call(1.0);
-    } catch (e) {
-      debugPrint('[YoloModelDownloader] Download error from $url: $e');
-      if (await dest.exists()) await dest.delete();
-    }
-  }
-
-  /// Delete the cached model to force a fresh download next time.
-  static Future<void> clearCache() async {
-    final dir  = await getApplicationDocumentsDirectory();
-    final file = File('${dir.path}/$_modelFileName');
-    if (await file.exists()) await file.delete();
-    debugPrint('[YoloModelDownloader] Cache cleared');
-  }
+  /// Delete the cached model to force a fresh download next time. Pass the
+  /// [modelUrl] that was used, or nothing for the bundled model.
+  static Future<void> clearCache([String? modelUrl]) => _store.clear(modelUrl);
 }
 
 class YoloModelDownloadException implements Exception {

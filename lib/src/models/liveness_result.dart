@@ -73,16 +73,18 @@ class LivenessResult {
   final bool isRealHuman;
   final bool spoofDetected;
 
-  /// True if the FaceAntiSpoofing TFLite model flagged potential deepfake.
+  /// True if the TFLite anti-spoof model flagged the face as fake.
   final bool deepfakeDetected;
 
-  /// Raw FaceAntiSpoofing model score (null when TFLite disabled).
+  /// Anti-spoof model score, 0.0 (fake) – 1.0 (real); the median of recent
+  /// frames. Null when TFLite is disabled or its model could not be loaded.
   final double? tfliteScore;
 
-  /// Raw MiniFASNet video-replay model score (null when disabled).
+  /// Combined video-replay score, 0.0 (replay) – 1.0 (real). Null when
+  /// disabled.
   final double? videoReplayScore;
 
-  /// True if MiniFASNet flagged a video-replay attack.
+  /// True if the session was flagged as a video-replay attack.
   final bool videoReplayDetected;
 
   // ── Meta ────────────────────────────────────────────────────────────────

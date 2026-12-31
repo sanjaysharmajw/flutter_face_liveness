@@ -37,6 +37,11 @@ class AntiSpoofResult {
 ///   8. Brightness variance        (0.12) — screens have stable backlight; real rooms flicker
 ///   9. Motion jitter              (0.05) — real micro-tremors vs. smooth video playback
 class AntiSpoofEngine {
+  AntiSpoofEngine({this.threshold = 0.50});
+
+  /// Minimum composite confidence to accept a face as real.
+  final double threshold;
+
   static const int _warmupFrames = 6;
   static const int _historySize  = 12;
 
@@ -147,8 +152,15 @@ class AntiSpoofEngine {
                       brightnessScore * 0.12 +
                       jitterScore    * 0.05;
 
+    // A live camera never reports exactly the same eyes and pose for a whole
+    // window of frames, so this is a frozen or injected image whatever the
+    // other signals say.
+    final isFrozen = _yawHistory.length == _historySize &&
+        eyeVar < 1e-9 && jitterScore < 1e-6;
+    if (isFrozen) reasons.add('completely static input');
+
     return AntiSpoofResult(
-      isReal: composite >= 0.50,
+      isReal: composite >= threshold && !isFrozen,
       confidence: composite,
       signalScores: scores,
       rejectionReason: reasons.isNotEmpty ? reasons.join('; ') : null,

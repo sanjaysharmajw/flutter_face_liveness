@@ -22,7 +22,7 @@ class LivenessConfig {
 
     // ── Anti-spoof ───────────────────────────────────────────────────────
     this.enableAntiSpoof = true,
-    this.antiSpoofThreshold = 0.45,
+    this.antiSpoofThreshold = 0.50,
 
     // ── Frame quality ────────────────────────────────────────────────────
     this.enableBrightnessCheck = true,
@@ -58,8 +58,8 @@ class LivenessConfig {
     // ── Face Identity ────────────────────────────────────────────────────
     this.enableFaceId = false,
     this.faceIdMode = FaceIdMode.auto,
-    this.faceIdSimilarityThreshold = 0.82,
-    this.registrationDuplicateThreshold = 0.75,
+    this.faceIdSimilarityThreshold = 0.70,
+    this.registrationDuplicateThreshold = 0.60,
     this.minEmbeddingQuality = 0.50,
     this.faceDetectorBackend = FaceDetectorBackend.mlkit,
     this.yoloModelUrl,
@@ -102,7 +102,10 @@ class LivenessConfig {
   final FaceDetectorMode faceDetectorPerformanceMode;
 
   // ── Anti-spoof ───────────────────────────────────────────────────────────
-  /// Enable heuristic + ML-based anti-spoof validation.
+  /// Enable heuristic anti-spoof validation.
+  ///
+  /// With `actions: []` and no anti-spoof model enabled, the session also waits
+  /// for one natural blink, because the heuristics alone accept a photo.
   final bool enableAntiSpoof;
 
   /// Minimum composite confidence score (0.0–1.0) to accept a real face.
@@ -122,7 +125,8 @@ class LivenessConfig {
   final double blurThreshold;
 
   // ── TFLite ────────────────────────────────────────────────────────────────
-  /// Enable TensorFlow Lite model for advanced anti-spoof inference.
+  /// Enable the TensorFlow Lite anti-spoof model. Uses the bundled
+  /// MiniFASNet-V2 unless [tfliteModelPath] or [tfliteModelUrl] is set.
   final bool enableTFLite;
 
   /// Flutter asset key (e.g. `'assets/anti_spoof.tflite'`) or absolute
@@ -132,14 +136,17 @@ class LivenessConfig {
   /// HTTPS URL to auto-download the TFLite model from on first use.
   final String? tfliteModelUrl;
 
-  /// Input image size expected by the TFLite model (square).
+  /// Input image size expected by your own TFLite model (square). Ignored for
+  /// the bundled one.
   final int? tfliteInputSize;
 
   /// TFLite real-score below this threshold flags [LivenessResult.deepfakeDetected].
   final double tfliteDeepfakeThreshold;
 
   // ── Video Replay Detection ────────────────────────────────────────────────
-  /// Enable MiniFASNet-based video-replay attack detection (second TFLite model).
+  /// Enable video-replay attack detection: MiniFASNet-V2 plus motion, texture
+  /// and lighting checks. Shares one model run with [enableTFLite] when both use
+  /// the bundled model.
   final bool enableVideoReplayDetection;
 
   final String? videoReplayModelPath;
@@ -157,10 +164,11 @@ class LivenessConfig {
   /// Hash consecutive frames and reject static-image replay attacks.
   final bool enableDuplicateFrameDetection;
 
-  /// Number of recent frame hashes kept for duplicate comparison.
+  /// How many identical frames in a row are treated as a static image.
   final int duplicateFrameWindowSize;
 
-  /// Enable MediaPipe Face Mesh detection (468 3-D landmarks).
+  /// Enable MediaPipe Face Mesh detection (468 3-D landmarks). Android only;
+  /// ignored on iOS, where ML Kit does not offer it.
   final bool enableFaceMesh;
 
   // ── Face Identity ─────────────────────────────────────────────────────────
@@ -183,13 +191,13 @@ class LivenessConfig {
 
   /// Cosine-similarity threshold (0.0–1.0) for matching in [FaceIdMode.auto]
   /// and [FaceIdMode.verificationOnly].
-  /// Default 0.82 — gallery-based best-of-5 matching.
-  /// Raise toward 0.86 for stricter matching; lower toward 0.78 if misses occur.
+  /// Default 0.70. Raise toward 0.80 for stricter matching; lower toward 0.60
+  /// if registered people are often not recognised.
   final double faceIdSimilarityThreshold;
 
   /// Similarity at or above which a registration attempt is blocked as a
   /// duplicate in [FaceIdMode.registrationOnly].
-  /// Default 0.75 — intentionally lower than [faceIdSimilarityThreshold] to
+  /// Default 0.60 — intentionally lower than [faceIdSimilarityThreshold] to
   /// be conservative: borderline cases are rejected rather than double-registered.
   final double registrationDuplicateThreshold;
 

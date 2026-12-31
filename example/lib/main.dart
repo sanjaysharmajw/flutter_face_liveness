@@ -566,7 +566,7 @@ class LivenessScreen extends StatelessWidget {
         enableBlurDetection: true,
         enableFaceId: enableFaceId,
         faceIdMode: faceIdMode,
-        // SDK default (0.82) — no override.
+        // faceIdSimilarityThreshold: SDK default (0.70) — no override.
         enableTFLite: enableTFLite,
         enableVideoReplayDetection: enableVideoReplay,
         enableBestFrontalCapture: enableBestFrontalCapture,

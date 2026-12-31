@@ -1,5 +1,4 @@
 import 'dart:async' show unawaited;
-import 'dart:io' show Platform;
 import 'dart:math' show min;
 import 'dart:ui' show Rect, Offset;
 
@@ -15,6 +14,7 @@ import 'models/detection_status.dart';
 import 'models/frame_quality.dart';
 import 'camera/camera_service.dart';
 import 'ml/face_detector_service.dart';
+import 'ml/score_tracker.dart';
 import 'ml/tflite_service.dart';
 import 'ml/tflite_model_downloader.dart';
 import 'ml/video_replay_model_downloader.dart';
@@ -51,6 +51,25 @@ class _IdentityFaceBox {
       );
 }
 
+/// One camera frame to compute a face embedding from. All coordinates are in
+/// the upright image.
+class _IdentityFrame {
+  const _IdentityFrame(this.raw, this.box, this.leftEye, this.rightEye);
+
+  _IdentityFrame.fromFace(RawFrameData raw, FaceData face)
+      : this(raw, face.boundingBox,
+            _offset(face.leftEyePosition), _offset(face.rightEyePosition));
+
+  final RawFrameData raw;
+  final Rect box;
+  final Offset? leftEye;
+  final Offset? rightEye;
+
+  bool get hasEyes => leftEye != null && rightEye != null;
+
+  static Offset? _offset(LandmarkPoint? p) => p == null ? null : Offset(p.x, p.y);
+}
+
 /// ChangeNotifier that drives the full liveness verification session.
 ///
 /// Lifecycle: [initialize] → frames processed automatically → callbacks fired.
@@ -82,26 +101,36 @@ class LivenessController extends ChangeNotifier {
   ScrfdFaceDetectorService? _scrfdDetector;
   LivenessEngine?         _engine;
 
-  bool _isInitialized = false;
-  bool _isDisposed    = false;
+  bool _isInitialized  = false;
+  bool _isInitializing = false;
+  bool _isDisposed     = false;
+
+  // Increases on every reset. Async work started in an earlier session compares
+  // it before touching any state, so a late result cannot leak into a new one.
+  int _session = 0;
+
+  // Final verdict: completed or failed. Null while the session is running or
+  // the engine is done but model scores / Face ID are still being evaluated.
+  DetectionStatus? _outcome;
+
   FaceData?      _currentFace;
   FrameQuality?  _lastQuality;
   RawFrameData?  _lastRawFrame;
   FaceMeshData?  _lastMeshData;
 
-  // Up to 5 frontal frames collected during the session (|yaw|+|pitch| < 15°).
+  // Up to 7 frontal frames collected during the session (|yaw|+|pitch| < 20°).
   // Their embeddings are averaged at session end for a stable identity estimate.
   static const int    _maxFrontalFrames   = 7;
+  static const int    _minFrontalFrames   = 3;
   static const double _frontalAngleLimit  = 20.0;
-  // [detection] is populated only when faceDetectorBackend != mlkit — the
-  // secondary backend's box/keypoints for this frame supersede ML Kit's when
-  // computing the embedding (see _onEngineComplete). Null under the default
-  // mlkit backend.
-  final List<({RawFrameData raw, FaceData face, _IdentityFaceBox? detection})> _frontalFrames = [];
+  // Frames with ML Kit's own box and eyes.
+  final List<_IdentityFrame> _frontalFrames = [];
+  // Frames with the secondary detector's box and eyes (yolov8/scrfd). Preferred;
+  // topped up from _frontalFrames when that detector delivered too few.
+  final List<_IdentityFrame> _detectorFrames = [];
   // Best single frontal frame — fallback if no frames pass the angle limit.
   RawFrameData?      _bestFrontalFrame;
   FaceData?          _bestFrontalFace;
-  _IdentityFaceBox?  _bestFrontalDetection;
   double         _bestFrontalScore = double.infinity;
   String?        _error;
   double?        _faceIdModelDownloadProgress;
@@ -109,17 +138,18 @@ class LivenessController extends ChangeNotifier {
   double?        _scrfdModelDownloadProgress;
   double?        _tfliteModelDownloadProgress;
   String?        _tfliteWarning;
-  double?        _lastTfliteScore;
+  final _tfliteScores = ScoreTracker();
   bool           _isTfliteRunning = false;
   Future<void>?  _tfliteFuture;
 
-  double?        _lastVideoReplayScore;
+  final _videoReplayScores = ScoreTracker();
   bool           _isVideoReplayRunning = false;
   Future<void>?  _videoReplayFuture;
 
   // Only one non-mlkit backend is ever active per session (single enum
   // value), so one flag covers both YOLOv8 and SCRFD.
   bool           _isSecondaryDetectorRunning = false;
+  Future<void>?  _secondaryDetectorFuture;
   // Live confirmation that the selected secondary backend (yolov8/scrfd) is
   // actually running — surfaced via [secondaryDetectorRunCount]/
   // [lastSecondaryDetectionCount] so an app (or the example app) can show
@@ -202,8 +232,8 @@ class LivenessController extends ChangeNotifier {
   int?            get lastSecondaryDetectionCount => _lastSecondaryDetectionCount;
   FaceData?       get currentFace           => _currentFace;
   FrameQuality?   get lastQuality           => _lastQuality;
-  double?         get lastVideoReplayScore   => _lastVideoReplayScore;
-  double?         get lastTfliteScore        => _lastTfliteScore;
+  double?         get lastVideoReplayScore   => _videoReplayScores.value;
+  double?         get lastTfliteScore        => _tfliteScores.value;
   double?         get liveHeuristicScore     => _liveHeuristicScore;
   double?         get liveLaplacianScore     => _liveLaplacianScore;
   double?         get liveHetScore          => _liveHetScore;
@@ -217,8 +247,15 @@ class LivenessController extends ChangeNotifier {
   String?         get error           => _error;
   CameraController? get cameraController => _cameraService.controller;
 
-  DetectionStatus get status =>
-      _isInitialized ? _engine!.status : DetectionStatus.initializing;
+  /// [DetectionStatus.completed] is reported only once the whole session has
+  /// passed; while scores and Face ID are still being evaluated after the last
+  /// action it is [DetectionStatus.ready].
+  DetectionStatus get status {
+    if (!_isInitialized) return DetectionStatus.initializing;
+    if (_outcome != null) return _outcome!;
+    final s = _engine!.status;
+    return s == DetectionStatus.completed ? DetectionStatus.ready : s;
+  }
   LivenessAction? get currentAction  =>
       _isInitialized ? _engine!.currentAction : null;
   double  get progress          => _isInitialized ? _engine!.progress             : 0.0;
@@ -234,105 +271,130 @@ class LivenessController extends ChangeNotifier {
 
   // ── Initialisation ──────────────────────────────────────────────────────
 
+  /// Loads the models and opens the camera. Safe to call again after a failure
+  /// (see [error]); ignored while running or once initialised.
   Future<void> initialize() async {
+    if (_isDisposed || _isInitializing || _isInitialized) return;
+    _isInitializing = true;
+    _error = null;
+    _tfliteWarning = null;
+    _releaseModels(); // left over from a failed attempt
+    notifyListeners();
     try {
-      // TFLite anti-spoof model (optional)
+      await _initialize();
+    } finally {
+      _isInitializing = false;
+      if (_isDisposed) {
+        // Disposed while loading: dispose() ran before these existed.
+        _releaseModels();
+        await _cameraService.dispose();
+      }
+    }
+  }
+
+  void _releaseModels() {
+    _tflite?.dispose();
+    _videoReplay?.dispose();
+    _faceIdentity?.dispose();
+    _yoloDetector?.dispose();
+    _scrfdDetector?.dispose();
+    _engine?.dispose();
+    _tflite        = null;
+    _videoReplay   = null;
+    _faceIdentity  = null;
+    _yoloDetector  = null;
+    _scrfdDetector = null;
+    _engine        = null;
+  }
+
+  /// Loads the bundled MiniFASNet model, or null when unavailable.
+  Future<TFLiteService?> _loadBundledSpoofModel() => _loadSpoofModel(
+        ensureModel: (onProgress) =>
+            VideoReplayModelDownloader(
+              modelUrl: VideoReplayModelDownloader.bundledModelUrl,
+              onProgress: onProgress,
+            ).ensureModel(),
+        clearCache: VideoReplayModelDownloader.clearCache,
+        create: (path) => TFLiteService(
+          modelPath:      path,
+          inputSize:      VideoReplayModelDownloader.bundledInputSize,
+          realClassIndex: VideoReplayModelDownloader.bundledRealClassIndex,
+          cropScale:      VideoReplayModelDownloader.bundledCropScale,
+          useImageNetBgr: VideoReplayModelDownloader.bundledUseImageNetBgr,
+        ),
+      );
+
+  Future<TFLiteService?> _loadSpoofModel({
+    String? path,
+    required Future<String> Function(void Function(double) onProgress) ensureModel,
+    required Future<void> Function() clearCache,
+    required TFLiteService Function(String path) create,
+  }) async {
+    try {
+      final modelPath = path ?? await ensureModel((p) {
+        _tfliteModelDownloadProgress = p;
+        notifyListeners();
+      });
+      if (_isDisposed) return null;
+      final service = create(modelPath);
+      if (await service.load()) return service;
+      service.dispose();
+      // Corrupted download — wipe it so the next launch fetches it again.
+      if (path == null) await clearCache();
+      debugPrint('[LivenessController] Anti-spoof model failed to load: $modelPath');
+    } catch (e) {
+      debugPrint('[LivenessController] Anti-spoof model unavailable: $e');
+    } finally {
+      _tfliteModelDownloadProgress = null;
+      notifyListeners();
+    }
+    return null;
+  }
+
+  Future<void> _initialize() async {
+    try {
+      // Anti-spoof models (optional). enableTFLite and
+      // enableVideoReplayDetection use the same bundled model unless given
+      // their own, so it is loaded and run only once for both.
+      final customTflite = _config.tfliteModelPath != null || _config.tfliteModelUrl != null;
+      final customReplay = _config.videoReplayModelPath != null || _config.videoReplayModelUrl != null;
+      final bundled = (_config.enableTFLite && !customTflite) ||
+              (_config.enableVideoReplayDetection && !customReplay)
+          ? await _loadBundledSpoofModel()
+          : null;
+      if (_isDisposed) { bundled?.dispose(); return; }
+
       if (_config.enableTFLite) {
-        try {
-          String? modelPath = _config.tfliteModelPath;
-
-          // Resolve download URL: prefer user-supplied, fall back to bundled default
-          final downloadUrl = _config.tfliteModelUrl ?? TFLiteModelDownloader.bundledModelUrl;
-
-          // Auto-download when no local path is set
-          if (modelPath == null) {
-            final downloader = TFLiteModelDownloader(
-              modelUrl: downloadUrl,
-              onProgress: (p) {
-                _tfliteModelDownloadProgress = p;
-                notifyListeners();
-              },
-            );
-            modelPath = await downloader.ensureModel();
-            if (_isDisposed) return;
-            _tfliteModelDownloadProgress = null;
-            notifyListeners();
-          }
-
-          // Resolve input size: prefer user-supplied, otherwise use bundled model's size
-          final inputSize = _config.tfliteInputSize ??
-              (_config.tfliteModelPath == null && _config.tfliteModelUrl == null
-                  ? TFLiteModelDownloader.bundledInputSize
-                  : 128);
-
-          _tflite = TFLiteService(modelPath: modelPath, inputSize: inputSize);
-          final loaded = await _tflite!.load();
-          if (!loaded) {
-            // Corrupted or wrong model — wipe the cache so next launch re-downloads
-            if (!modelPath.startsWith('assets/')) {
-              await TFLiteModelDownloader.clearCache();
-              debugPrint('[LivenessController] Corrupted TFLite cache cleared — will re-download next launch');
-            }
-            _tfliteWarning = 'TFLite model failed to load (cache cleared — restart to re-download)';
-            _tflite = null;
-          }
-        } catch (e) {
-          debugPrint('[LivenessController] TFLite unavailable this session: $e');
-          _tfliteWarning = 'TFLite unavailable: $e';
-          _tflite = null;
-          _tfliteModelDownloadProgress = null;
+        _tflite = !customTflite ? bundled : await _loadSpoofModel(
+          path: _config.tfliteModelPath,
+          ensureModel: (onProgress) => TFLiteModelDownloader(
+            modelUrl: _config.tfliteModelUrl!, onProgress: onProgress,
+          ).ensureModel(),
+          clearCache: () => TFLiteModelDownloader.clearCache(_config.tfliteModelUrl),
+          create: (path) => TFLiteService(
+              modelPath: path, inputSize: _config.tfliteInputSize ?? 128),
+        );
+        if (_tflite == null) {
+          _tfliteWarning = 'Anti-spoof model could not be loaded — '
+              'check the internet connection and restart';
         }
       }
-
-      // MiniFASNet video-replay detection model (optional)
       if (_config.enableVideoReplayDetection) {
-        try {
-          String? modelPath = _config.videoReplayModelPath;
-          final downloadUrl = _config.videoReplayModelUrl ??
-              VideoReplayModelDownloader.bundledModelUrl;
-          if (modelPath == null) {
-            final downloader = VideoReplayModelDownloader(
-              modelUrl: downloadUrl,
-              onProgress: (p) {
-                _tfliteModelDownloadProgress = p;
-                notifyListeners();
-              },
-            );
-            modelPath = await downloader.ensureModel();
-            if (_isDisposed) return;
-            _tfliteModelDownloadProgress = null;
-            notifyListeners();
-          }
-          final inputSize = _config.videoReplayInputSize ??
-              (_config.videoReplayModelPath == null &&
-                      _config.videoReplayModelUrl == null
-                  ? VideoReplayModelDownloader.bundledInputSize
-                  : 80);
-          final isCustomModel = _config.videoReplayModelPath != null ||
-              _config.videoReplayModelUrl != null;
-          _videoReplay = TFLiteService(
-            modelPath:        modelPath,
-            inputSize:        inputSize,
-            realClassIndex:   VideoReplayModelDownloader.bundledRealClassIndex,
-            cropScale:        isCustomModel ? 1.4 : VideoReplayModelDownloader.bundledCropScale,
-            useImageNetBgr:   isCustomModel ? false : VideoReplayModelDownloader.bundledUseImageNetBgr,
-          );
-          final loaded = await _videoReplay!.load();
-          if (!loaded) {
-            if (!modelPath.startsWith('assets/')) {
-              await VideoReplayModelDownloader.clearCache();
-            }
-            debugPrint('[LivenessController] VideoReplay model FAILED to load — path=$modelPath');
-            _videoReplay = null;
-          } else {
-            debugPrint('[LivenessController] VideoReplay model loaded OK — path=$modelPath inputSize=$inputSize realClassIndex=${VideoReplayModelDownloader.bundledRealClassIndex}');
-          }
-        } catch (e) {
-          debugPrint('[LivenessController] VideoReplay unavailable: $e');
-          _videoReplay = null;
-          _tfliteModelDownloadProgress = null;
-        }
+        _videoReplay = !customReplay ? bundled : await _loadSpoofModel(
+          path: _config.videoReplayModelPath,
+          ensureModel: (onProgress) => VideoReplayModelDownloader(
+            modelUrl: _config.videoReplayModelUrl!, onProgress: onProgress,
+          ).ensureModel(),
+          clearCache: () => VideoReplayModelDownloader.clearCache(_config.videoReplayModelUrl),
+          create: (path) => TFLiteService(
+            modelPath:      path,
+            inputSize:      _config.videoReplayInputSize ?? 80,
+            realClassIndex: VideoReplayModelDownloader.bundledRealClassIndex,
+            cropScale:      1.4,
+          ),
+        );
       }
+      if (_isDisposed) return;
 
       // FaceNet face identity — auto-downloads model on first run (optional).
       // Failure is isolated: a bad download or corrupted cache disables Face ID
@@ -356,6 +418,7 @@ class LivenessController extends ChangeNotifier {
           notifyListeners();
         } catch (e) {
           debugPrint('[LivenessController] FaceId unavailable this session: $e');
+          _faceIdentity?.dispose();
           _faceIdentity = null;
           _faceIdModelDownloadProgress = null;
         }
@@ -381,6 +444,7 @@ class LivenessController extends ChangeNotifier {
           notifyListeners();
         } catch (e) {
           debugPrint('[LivenessController] YOLOv8 face detector unavailable this session: $e');
+          _yoloDetector?.dispose();
           _yoloDetector = null;
           _yoloModelDownloadProgress = null;
         }
@@ -403,20 +467,21 @@ class LivenessController extends ChangeNotifier {
           notifyListeners();
         } catch (e) {
           debugPrint('[LivenessController] SCRFD face detector unavailable this session: $e');
+          _scrfdDetector?.dispose();
           _scrfdDetector = null;
           _scrfdModelDownloadProgress = null;
         }
       }
+
+      if (_isDisposed) return;
 
       _engine = LivenessEngine(
         requiredActions: _actions,
         config: _config,
         onActionCompleted: (_) => notifyListeners(),
         onStatusChanged:   (_) => notifyListeners(),
-        onAllActionsCompleted: (r) => _onEngineComplete(r),
+        onAllActionsCompleted: (r) => unawaited(_onEngineComplete(r)),
       );
-
-      if (_isDisposed) return;
 
       final camera = await _cameraService.getFrontCamera();
       if (camera == null) {
@@ -431,9 +496,11 @@ class LivenessController extends ChangeNotifier {
         onFrame: (image) => _processFrame(image, camera),
       );
 
+      if (_isDisposed) return;
       _isInitialized = true;
       notifyListeners();
     } catch (e) {
+      debugPrint('[LivenessController] Camera initialization failed: $e');
       _error = 'Camera initialization failed: $e';
       notifyListeners();
     }
@@ -452,6 +519,7 @@ class LivenessController extends ChangeNotifier {
     // list it's iterating, or Dart throws ConcurrentModificationError —
     // stop processing new frames as soon as the session is done.
     if (_engine?.isComplete ?? false) return;
+    final session = _session;
 
     final result = await _faceDetector.processCameraImage(
       image,
@@ -461,7 +529,7 @@ class LivenessController extends ChangeNotifier {
           _config.enableVideoReplayDetection || _config.enableBestFrontalCapture,
     );
 
-    if (_isDisposed) return;
+    if (_isDisposed || session != _session) return;
 
     _currentFace  = result.faces.isNotEmpty ? result.faces.first : null;
     _lastQuality  = result.quality;
@@ -472,98 +540,12 @@ class LivenessController extends ChangeNotifier {
     // and — when Face ID is on — collect frontal frames for identity, averaged
     // at session end for a stable embedding (single-frame embeddings are noisy).
     //
-    // This runs BEFORE _engine?.processFrame() below — not after — even
-    // though it was previously the other way around. Reason: when this
-    // frame happens to complete the last required action,
-    // _engine.processFrame() synchronously invokes onAllActionsCompleted →
-    // _onEngineComplete(), which (when TFLite/video-replay aren't currently
-    // mid-inference) synchronously snapshots _frontalFrames/_bestFrontalFrame
-    // before hitting its own first `await` — i.e. before this frame would
-    // otherwise get a chance to update them. Running this block first closes
-    // that race for the synchronous (mlkit) path entirely. It's still safe
-    // with respect to the blink-latency fix below: everything in this block
-    // is either instant synchronous math or wrapped in `unawaited()` (the
-    // yolov8/scrfd branch), so it adds zero delay before
-    // _engine.processFrame() runs.
+    // Runs BEFORE _engine.processFrame() below: when this frame completes the
+    // last action, that call starts _onEngineComplete() synchronously, which
+    // must already see this frame. Nothing in here awaits.
     if ((_config.enableFaceId || _config.enableBestFrontalCapture) &&
         _currentFace != null && result.rawFrame != null) {
-      final frontality = _currentFace!.headEulerAngleY.abs() + _currentFace!.headEulerAngleX.abs();
-      final isCandidateForBest = frontality < _bestFrontalScore;
-      // Multi-sample collection is a Face ID concern only (averaging embeddings) —
-      // best-frontal capture alone only needs the single best frame below.
-      final isCandidateForCollection = _config.enableFaceId &&
-          frontality < _frontalAngleLimit && _frontalFrames.length < _maxFrontalFrames;
-      final raw  = result.rawFrame!;
-      final face = _currentFace!;
-
-      // When a secondary backend (yolov8/scrfd) is selected, run it on this
-      // frame to get the box/eye-points that will feed the embedding instead
-      // of ML Kit's own landmarks. Fire-and-forget (unawaited, guarded by
-      // _isSecondaryDetectorRunning) — NOT awaited inline, because
-      // CameraService holds _isProcessingFrame true for this entire function
-      // call, so awaiting here would throttle camera-frame delivery to the
-      // detector's round-trip rate and delay every subsequent frame's
-      // liveness-action detection too (see CHANGELOG).
-      //
-      // The detector call is only ever CONSTRUCTED (which — being an async
-      // function — starts executing immediately, sending a message to the
-      // worker isolate before its first `await`) inside the full guard
-      // below. Building it earlier, unconditionally, would dispatch an
-      // inference request on every qualifying camera frame (~20-30fps)
-      // instead of only the ~7-15 identity-eligible candidate frames per
-      // session — exactly the flood this guard exists to prevent.
-      if (_config.enableFaceId &&
-          (isCandidateForBest || isCandidateForCollection) &&
-          !_isSecondaryDetectorRunning) {
-        Future<List<_IdentityFaceBox>>? detectorCall;
-        if (_config.faceDetectorBackend == FaceDetectorBackend.yolov8 && _yoloDetector != null) {
-          detectorCall = _yoloDetector!.detectFromRawFrame(
-            imageBytes: raw.imageBytes,
-            imageWidth: raw.imageWidth,
-            imageHeight: raw.imageHeight,
-            confidenceThreshold: _config.yoloConfidenceThreshold,
-            iouThreshold: _config.yoloIouThreshold,
-          ).then((detections) => detections.map(_IdentityFaceBox.fromYolo).toList());
-        } else if (_config.faceDetectorBackend == FaceDetectorBackend.scrfd && _scrfdDetector != null) {
-          detectorCall = _scrfdDetector!.detectFromRawFrame(
-            imageBytes: raw.imageBytes,
-            imageWidth: raw.imageWidth,
-            imageHeight: raw.imageHeight,
-            confidenceThreshold: _config.scrfdConfidenceThreshold,
-            iouThreshold: _config.scrfdIouThreshold,
-          ).then((detections) => detections.map(_IdentityFaceBox.fromScrfd).toList());
-        }
-
-        if (detectorCall != null) {
-          _isSecondaryDetectorRunning = true;
-          unawaited(detectorCall.then((detections) {
-            _isSecondaryDetectorRunning = false;
-            if (_isDisposed) return;
-            _secondaryDetectorRunCount++;
-            _lastSecondaryDetectionCount = detections.length;
-            notifyListeners(); // live proof-of-detection UI (e.g. a backend badge) updates immediately, not just on the next camera frame
-            _IdentityFaceBox? best;
-            if (detections.isNotEmpty) {
-              best = detections.reduce((a, b) =>
-                  a.boundingBox.width * a.boundingBox.height >
-                  b.boundingBox.width * b.boundingBox.height ? a : b);
-            }
-            // Re-check candidacy — by the time this resolves, later frames may
-            // have already updated _bestFrontalScore/_frontalFrames.
-            _recordFrontalFrame(
-              frontality: frontality, raw: raw, face: face, detection: best,
-            );
-          }));
-        } else {
-          _recordFrontalFrame(
-            frontality: frontality, raw: raw, face: face, detection: null,
-          );
-        }
-      } else {
-        _recordFrontalFrame(
-          frontality: frontality, raw: raw, face: face, detection: null,
-        );
-      }
+      _collectFrontalFrame(result.rawFrame!, _currentFace!);
     }
 
     // Liveness action detection (blink/turn/smile/etc.) — must never be
@@ -574,61 +556,12 @@ class LivenessController extends ChangeNotifier {
     // eye-closed→open blink transition). Nothing above this line awaits.
     _engine?.processFrame(result.faces, quality: result.quality, meshData: result.meshData);
 
-    // Fire TFLite anti-spoof inference async; result is stored in _lastTfliteScore
-    // and attached to LivenessResult at session end. Guard with _isTfliteRunning
-    // so frames don't queue up if inference is slower than the camera rate.
+    // Anti-spoof models run async; one at a time each, so frames don't queue up
+    // when inference is slower than the camera.
     final rawForTflite  = result.rawFrame ?? _lastRawFrame;
     final faceForTflite = _currentFace;
-    if (_tflite != null && !_isTfliteRunning) {
-      if (rawForTflite == null) {
-        debugPrint('[LivenessController] TFLite skip — rawFrame null');
-      } else if (faceForTflite == null) {
-        debugPrint('[LivenessController] TFLite skip — no face detected');
-      } else {
-        _isTfliteRunning = true;
-        _tfliteFuture = _tflite!.run(
-          imageBytes:        rawForTflite.imageBytes,
-          imageWidth:        rawForTflite.imageWidth,
-          imageHeight:       rawForTflite.imageHeight,
-          faceBoundingBox:   faceForTflite.boundingBox,
-          sensorOrientation: rawForTflite.sensorOrientation,
-        ).then((tfliteResult) {
-          if (_isDisposed) return;
-          _isTfliteRunning = false;
-          if (tfliteResult != null) {
-            _lastTfliteScore = tfliteResult.realScore;
-            if (_tfliteWarning != null) {
-              _tfliteWarning = null;  // clear stale warning once inference succeeds
-              notifyListeners();
-            }
-          } else {
-            _tfliteWarning = 'TFLite inference failed — see console for [TFLiteService] error';
-            notifyListeners();
-          }
-          _tfliteFuture = null;
-        });
-        unawaited(_tfliteFuture!);
-      }
-    }
-
-    // Video-replay inference (MiniFASNet) — same guard pattern as TFLite
-    if (_videoReplay != null && !_isVideoReplayRunning) {
-      if (rawForTflite != null && faceForTflite != null) {
-        _isVideoReplayRunning = true;
-        _videoReplayFuture = _videoReplay!.run(
-          imageBytes:        rawForTflite.imageBytes,
-          imageWidth:        rawForTflite.imageWidth,
-          imageHeight:       rawForTflite.imageHeight,
-          faceBoundingBox:   faceForTflite.boundingBox,
-          sensorOrientation: rawForTflite.sensorOrientation,
-        ).then((r) {
-          if (_isDisposed) return;
-          _isVideoReplayRunning = false;
-          if (r != null) _lastVideoReplayScore = r.realScore;
-          _videoReplayFuture = null;
-        });
-        unawaited(_videoReplayFuture!);
-      }
+    if (rawForTflite != null && faceForTflite != null) {
+      _runSpoofModels(rawForTflite, faceForTflite);
     }
 
     // Anti-replay heuristics — computed every frame with a detected face.
@@ -714,55 +647,166 @@ class LivenessController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Updates best-frontal / frontal-frame-collection state for one frame.
-  /// Called either synchronously (mlkit backend, or no eligible secondary
-  /// detector run) or from the secondary detector's `.then()` callback —
-  /// [frontality] is the value computed when the frame first arrived,
-  /// re-checked here against whatever _bestFrontalScore/_frontalFrames.length
-  /// is *now* (which may have moved on if this is a deferred callback).
-  void _recordFrontalFrame({
-    required double frontality,
-    required RawFrameData raw,
-    required FaceData face,
-    required _IdentityFaceBox? detection,
-  }) {
-    final isCandidateForBest = frontality < _bestFrontalScore;
-    final isCandidateForCollection = _config.enableFaceId &&
-        frontality < _frontalAngleLimit && _frontalFrames.length < _maxFrontalFrames;
+  static double _frontality(FaceData face) =>
+      face.headEulerAngleY.abs() + face.headEulerAngleX.abs();
 
-    if (isCandidateForBest) {
+  /// Remembers [raw] when it is the most frontal frame so far and, for Face ID,
+  /// collects it (and runs the secondary detector on it) when frontal enough.
+  void _collectFrontalFrame(RawFrameData raw, FaceData face) {
+    final frontality = _frontality(face);
+    if (frontality < _bestFrontalScore) {
       _bestFrontalScore = frontality;
       _bestFrontalFrame = raw;
       _bestFrontalFace  = face;
-      _bestFrontalDetection = detection;
     }
-    // Only collect frames where eye landmarks are available — these produce
-    // eye-aligned embeddings. Bbox-fallback embeddings are too noisy to average.
-    final hasEyesForBackend = _config.faceDetectorBackend != FaceDetectorBackend.mlkit
-        ? (detection?.hasEyes ?? false)
-        : (face.leftEyePosition != null && face.rightEyePosition != null);
-    if (isCandidateForCollection && hasEyesForBackend) {
-      _frontalFrames.add((raw: raw, face: face, detection: detection));
+    if (!_config.enableFaceId || frontality >= _frontalAngleLimit) return;
+
+    // Only frames with both eyes: they give eye-aligned crops. Embeddings of
+    // box-only crops are too noisy to average.
+    final frame = _IdentityFrame.fromFace(raw, face);
+    if (frame.hasEyes && _frontalFrames.length < _maxFrontalFrames) {
+      _frontalFrames.add(frame);
+    }
+    if (_detectorFrames.length < _maxFrontalFrames && !_isSecondaryDetectorRunning) {
+      _runSecondaryDetector(raw);
     }
   }
 
+  /// Runs the selected secondary backend (yolov8/scrfd) on [raw]. Not awaited by
+  /// the frame pipeline: CameraService drops frames until _processFrame returns,
+  /// so waiting here would slow down liveness-action detection.
+  void _runSecondaryDetector(RawFrameData raw) {
+    final Future<List<_IdentityFaceBox>> call;
+    if (_yoloDetector != null) {
+      call = _yoloDetector!.detectFromRawFrame(
+        imageBytes: raw.imageBytes,
+        imageWidth: raw.imageWidth,
+        imageHeight: raw.imageHeight,
+        rotation: raw.sensorOrientation,
+        confidenceThreshold: _config.yoloConfidenceThreshold,
+        iouThreshold: _config.yoloIouThreshold,
+      ).then((d) => d.map(_IdentityFaceBox.fromYolo).toList());
+    } else if (_scrfdDetector != null) {
+      call = _scrfdDetector!.detectFromRawFrame(
+        imageBytes: raw.imageBytes,
+        imageWidth: raw.imageWidth,
+        imageHeight: raw.imageHeight,
+        rotation: raw.sensorOrientation,
+        confidenceThreshold: _config.scrfdConfidenceThreshold,
+        iouThreshold: _config.scrfdIouThreshold,
+      ).then((d) => d.map(_IdentityFaceBox.fromScrfd).toList());
+    } else {
+      return;
+    }
+
+    final session = _session;
+    _isSecondaryDetectorRunning = true;
+    _secondaryDetectorFuture = call.then((detections) {
+      if (_isDisposed || session != _session) return;
+      _isSecondaryDetectorRunning = false;
+      _secondaryDetectorRunCount++;
+      _lastSecondaryDetectionCount = detections.length;
+      if (detections.isNotEmpty) {
+        final best = detections.reduce((a, b) =>
+            a.boundingBox.width * a.boundingBox.height >
+            b.boundingBox.width * b.boundingBox.height ? a : b);
+        if (best.hasEyes) {
+          _detectorFrames.add(_IdentityFrame(
+              raw, best.boundingBox, best.leftEye, best.rightEye));
+        }
+      }
+      notifyListeners(); // the backend badge updates immediately
+    });
+    unawaited(_secondaryDetectorFuture!);
+  }
+
+  void _runSpoofModels(RawFrameData raw, FaceData face) {
+    final session   = _session;
+    final isFrontal = _frontality(face) < _frontalAngleLimit;
+
+    Future<TFLiteResult?> run(TFLiteService model) => model.run(
+          imageBytes:        raw.imageBytes,
+          imageWidth:        raw.imageWidth,
+          imageHeight:       raw.imageHeight,
+          faceBoundingBox:   face.boundingBox,
+          sensorOrientation: raw.sensorOrientation,
+        );
+
+    final shared = identical(_tflite, _videoReplay);
+    if (_tflite != null && !_isTfliteRunning) {
+      _isTfliteRunning = true;
+      _tfliteFuture = run(_tflite!).then((r) {
+        if (_isDisposed || session != _session) return;
+        _isTfliteRunning = false;
+        if (r != null) {
+          _tfliteScores.add(r.realScore, isFrontal: isFrontal);
+          if (shared) _videoReplayScores.add(r.realScore, isFrontal: isFrontal);
+        }
+        final warning = r != null
+            ? null
+            : 'TFLite inference failed — see console for [TFLiteService] error';
+        if (warning != _tfliteWarning) {
+          _tfliteWarning = warning;
+          notifyListeners();
+        }
+      });
+      unawaited(_tfliteFuture!);
+    }
+    if (_videoReplay != null && !shared && !_isVideoReplayRunning) {
+      _isVideoReplayRunning = true;
+      _videoReplayFuture = run(_videoReplay!).then((r) {
+        if (_isDisposed || session != _session) return;
+        _isVideoReplayRunning = false;
+        if (r != null) _videoReplayScores.add(r.realScore, isFrontal: isFrontal);
+      });
+      unawaited(_videoReplayFuture!);
+    }
+  }
+
+  // ── Session end ─────────────────────────────────────────────────────────
+
   Future<void> _onEngineComplete(LivenessResult result) async {
+    final session = _session;
+    bool isStale() => _isDisposed || session != _session;
+
+    var finalResult = result;
+    String? failure;
+    try {
+      (finalResult, failure) = await _evaluate(result, isStale);
+    } catch (e) {
+      debugPrint('[LivenessController] Could not complete the session: $e');
+      failure = 'Verification could not be completed — please try again';
+    }
+    if (isStale()) return;
+
+    _outcome = failure == null ? DetectionStatus.completed : DetectionStatus.failed;
+    notifyListeners();
+    if (failure == null) {
+      onSuccess(finalResult);
+    } else {
+      onFailed(failure);
+    }
+  }
+
+  /// Applies the model scores, Face ID and capture to the engine's [result].
+  /// Returns the reason when the session must fail.
+  Future<(LivenessResult, String?)> _evaluate(
+    LivenessResult result, bool Function() isStale,
+  ) async {
     var finalResult = result;
 
-    // If a TFLite inference is still running, wait for it before reading the score.
-    // Without this await the score is always null (race condition: session completes
-    // on the same frame that fired the last unawaited inference).
-    if (_isTfliteRunning && _tfliteFuture != null) {
-      await _tfliteFuture;
-    }
-
-    // Await any in-flight video-replay inference
-    if (_isVideoReplayRunning && _videoReplayFuture != null) {
-      await _videoReplayFuture;
-    }
+    // Wait for work still running on the last frames; without this a short
+    // session could end without any score or detector result.
+    await Future.wait([
+      if (_isTfliteRunning && _tfliteFuture != null) _tfliteFuture!,
+      if (_isVideoReplayRunning && _videoReplayFuture != null) _videoReplayFuture!,
+      if (_isSecondaryDetectorRunning && _secondaryDetectorFuture != null)
+        _secondaryDetectorFuture!,
+    ]);
+    if (isStale()) return (finalResult, null);
 
     // ── Multi-signal video-replay / presentation-attack detection ──────────
-    // Three independent signals are combined; the most suspicious one wins.
+    // SOFT signals are averaged; HARD ones can each fail the session alone.
     //
     //  S1 – Spatial Laplacian variance (PRIMARY, AEC-immune)
     //       Measures per-frame skin micro-texture richness.
@@ -773,7 +817,7 @@ class LivenessController extends ChangeNotifier {
     //       Screen backlight is very stable; natural room light fluctuates.
     //       Camera AEC can partially neutralise this, so it is not the sole signal.
     //
-    //  S3 – MiniFASNet model (TERTIARY, only when non-degenerate score < 0.85)
+    //  S4 – MiniFASNet model (HARD): median score of the recent frames.
     if (_config.enableVideoReplayDetection) {
       // S1 — Spatial Laplacian variance (texture richness per frame)
       final meanLap = _faceCropLaplacianHistory.isNotEmpty
@@ -792,10 +836,8 @@ class LivenessController extends ChangeNotifier {
       final hetCV2   = _motionHeterogeneityScore();
       final hetScore = hetCV2 != null ? (hetCV2 / 0.05).clamp(0.0, 1.0) : null;
 
-      // S4 — MiniFASNet (skip degenerate ~0.94 outputs)
-      final modelScore = (_lastVideoReplayScore != null && _lastVideoReplayScore! < 0.85)
-          ? _lastVideoReplayScore!
-          : null;
+      // S4 — anti-spoof model
+      final modelScore = _videoReplayScores.value;
 
       // S5 — ReplayAnalyzer (perceptual fingerprint + micro-jitter + entropy + blink)
       final raResult = _replayAnalyzer.buildResult(threshold: _config.videoReplayThreshold);
@@ -823,200 +865,161 @@ class LivenessController extends ChangeNotifier {
       //  HARD signals (min): high-confidence discriminators that are almost
       //   never low for a real human — screenScore (skin warmth + no specular
       //   highlight matches a screen), flowScore (natural motion), geoScore
-      //   (3-D face geometry).  A single hard-signal failure still vetoes.
+      //   (face geometry) and the model, which was trained for exactly this.
+      //   A single hard-signal failure still vetoes.
       final softSignals = <double>[brightScore, raResult.overallScore];
       if (lapScore   != null) softSignals.add(lapScore);
       if (hetScore   != null) softSignals.add(hetScore);
-      if (modelScore != null) softSignals.add(modelScore);
       final softScore = softSignals.reduce((a, b) => a + b) / softSignals.length;
 
       double finalScore = softScore;
       if (screenScore != null) finalScore = min(finalScore, screenScore);
       if (flowScore   != null) finalScore = min(finalScore, flowScore);
       if (geoScore    != null) finalScore = min(finalScore, geoScore);
+      if (modelScore  != null) finalScore = min(finalScore, modelScore);
 
       final isReplay = finalScore < _config.videoReplayThreshold;
       debugPrint('[LivenessController] VideoReplay — '
           'lap=${meanLap?.toStringAsFixed(1) ?? "n/a"}(${lapScore?.toStringAsFixed(2) ?? "n/a"}) '
           'bright=${brightVar.toStringAsFixed(6)}(${brightScore.toStringAsFixed(2)}) '
           'het=${hetCV2?.toStringAsFixed(5) ?? "n/a"}(${hetScore?.toStringAsFixed(2) ?? "n/a"}) '
-          'model=${_lastVideoReplayScore?.toStringAsFixed(3) ?? "n/a"} '
+          'model=${modelScore?.toStringAsFixed(3) ?? "n/a"} '
           'final=${finalScore.toStringAsFixed(3)} isReplay=$isReplay');
 
       finalResult = finalResult.withVideoReplayResult(finalScore, videoReplayDetected: isReplay);
     }
 
     // Attach TFLite score + deepfake flag to the result
-    if (_lastTfliteScore != null) {
-      final isDeepfake = _lastTfliteScore! < _config.tfliteDeepfakeThreshold;
+    final tfliteScore = _tfliteScores.value;
+    if (tfliteScore != null) {
+      final isDeepfake = tfliteScore < _config.tfliteDeepfakeThreshold;
       finalResult = finalResult.withTfliteResult(
-        _lastTfliteScore!,
+        tfliteScore,
         deepfakeDetected: isDeepfake,
       );
       if (isDeepfake) {
-        debugPrint('[LivenessController] Deepfake flagged — tfliteScore=${_lastTfliteScore!.toStringAsFixed(3)} < threshold=${_config.tfliteDeepfakeThreshold}');
+        debugPrint('[LivenessController] Deepfake flagged — tfliteScore=${tfliteScore.toStringAsFixed(3)} < threshold=${_config.tfliteDeepfakeThreshold}');
       }
     }
 
-    // Resolve persistent faceId after successful liveness.
-    // Average embeddings from multiple frontal frames for a stable identity.
-    if (result.isSuccess && _faceIdentity != null) {
-      debugPrint('[FaceId] frontalFrames=${_frontalFrames.length}  bestScore=${_bestFrontalScore.toStringAsFixed(1)}°');
-
-      // Determine frames to process: collected frontal frames, or fallback to best single.
-      // Snapshot via List.of() — this loop awaits per-frame below, and iterating
-      // the live _frontalFrames list directly risks ConcurrentModificationError
-      // if it's ever mutated during that window (see the isComplete guard in
-      // _processFrame, which is the primary defense against that).
-      final framesToProcess = _frontalFrames.isNotEmpty
-          ? List.of(_frontalFrames)
-          : () {
-              final raw  = _bestFrontalFrame ?? _lastRawFrame;
-              final face = _bestFrontalFace  ?? _currentFace;
-              if (raw != null && face != null) {
-                return [(raw: raw, face: face, detection: _bestFrontalDetection)];
-              }
-              return <({RawFrameData raw, FaceData face, _IdentityFaceBox? detection})>[];
-            }();
-
-      if (framesToProcess.isNotEmpty) {
-        // Compute embedding for each frame in parallel sequence.
-        // When a secondary backend (yolov8/scrfd) supplied a detection for
-        // this frame, its box/eye-points are used instead of ML Kit's —
-        // otherwise (default mlkit backend, or a frame where the secondary
-        // detector found nothing) ML Kit's own landmarks are used, identical
-        // to today's behaviour.
-        final embeddings = <List<double>>[];
-        for (final f in framesToProcess) {
-          final box = f.detection?.boundingBox ?? f.face.boundingBox;
-          // The secondary detector's eyes are only used when BOTH are
-          // present — a box-only detection (possible for YOLO when keypoint
-          // visibility is below threshold; never for SCRFD, whose hasEyes is
-          // always true) falls back to ML Kit's own eye landmarks here.
-          final eyesFromDetector = f.detection?.leftEye != null && f.detection?.rightEye != null;
-          final leftEyeX  = eyesFromDetector ? f.detection!.leftEye!.dx  : f.face.leftEyePosition?.x;
-          final leftEyeY  = eyesFromDetector ? f.detection!.leftEye!.dy  : f.face.leftEyePosition?.y;
-          final rightEyeX = eyesFromDetector ? f.detection!.rightEye!.dx : f.face.rightEyePosition?.x;
-          final rightEyeY = eyesFromDetector ? f.detection!.rightEye!.dy : f.face.rightEyePosition?.y;
-          // FacePreprocessor.prepare() only ever uses ONE of {eyes, box} per
-          // call — eyes when both are non-null, box otherwise (see its
-          // `hasEyes` branch). coordinatesInSensorSpace must describe
-          // whichever one will actually be used, not just "a detection
-          // exists": if eyesFromDetector is false, the eye coords above are
-          // ML Kit's rotated-display-space fallback even though f.detection
-          // (and its sensor-space box) is non-null — tagging that case as
-          // sensor-space would skip the un-rotation ML Kit's coordinates
-          // need, silently cropping the wrong region.
-          final hasEyesForCall = leftEyeX != null && leftEyeY != null &&
-              rightEyeX != null && rightEyeY != null;
-          final coordinatesInSensorSpace =
-              hasEyesForCall ? eyesFromDetector : (f.detection != null);
-          final emb = await _faceIdentity!.computeEmbedding(
-            imageBytes:        f.raw.imageBytes,
-            imageWidth:        f.raw.imageWidth,
-            imageHeight:       f.raw.imageHeight,
-            faceBoundingBox:   box,
-            sensorOrientation: f.raw.sensorOrientation,
-            leftEyeX:          leftEyeX,
-            leftEyeY:          leftEyeY,
-            rightEyeX:         rightEyeX,
-            rightEyeY:         rightEyeY,
-            coordinatesInSensorSpace: coordinatesInSensorSpace,
-          );
-          if (emb != null) embeddings.add(emb);
-        }
-
-        if (embeddings.isNotEmpty) {
-          final match = await _faceIdentity!.identifyFromEmbeddings(embeddings);
-          if (match != null) {
-            if (match.isDuplicate) {
-              // registrationOnly mode: face already exists — block registration
-              debugPrint('[FaceId] Registration blocked — duplicate face ${match.faceId}  '
-                  'sim=${match.similarity.toStringAsFixed(3)}');
-              finalResult = finalResult.withFaceId(
-                match.faceId ?? '',
-                isNew: false,
-                alreadyRegistered: true,
-                matchScore: match.similarity,
-              );
-            } else if (match.isNotFound) {
-              // verificationOnly mode: no matching face — fail the session
-              debugPrint('[FaceId] Verification failed — face not found  '
-                  'bestSim=${match.similarity.toStringAsFixed(3)}');
-              onFailed('Face not recognized — please register first');
-              notifyListeners();
-              return;
-            } else if (match.faceId != null) {
-              finalResult = finalResult.withFaceId(
-                match.faceId!,
-                isNew: match.isNew,
-                matchScore: match.similarity,
-              );
-            }
-          }
-        }
-      }
-    }
-
-    // Block duplicate registration (registrationOnly mode)
-    if (finalResult.faceAlreadyRegistered == true) {
-      onFailed('Face already registered');
-      notifyListeners();
-      return;
-    }
-
-    // Reject session if video replay attack detected, regardless of liveness result
+    // Attacks are rejected before Face ID, so a fake can neither be matched
+    // nor registered.
     if (finalResult.videoReplayDetected) {
-      final scoreStr = finalResult.videoReplayScore != null
-          ? ' (${(finalResult.videoReplayScore! * 100).toStringAsFixed(1)}% real)'
-          : '';
-      onFailed('Video replay attack detected$scoreStr');
-      notifyListeners();
-      return;
+      final pct = (finalResult.videoReplayScore! * 100).toStringAsFixed(1);
+      return (finalResult, 'Video replay attack detected ($pct% real)');
+    }
+    if (finalResult.deepfakeDetected) {
+      final pct = (tfliteScore! * 100).toStringAsFixed(1);
+      return (finalResult, 'Deepfake detected ($pct% real)');
+    }
+    if (!result.isSuccess) {
+      return (finalResult, result.failureReason ?? 'Liveness check failed');
     }
 
-    // Reject session if deepfake detected
-    if (finalResult.deepfakeDetected) {
-      final scoreStr = finalResult.tfliteScore != null
-          ? ' (${(finalResult.tfliteScore! * 100).toStringAsFixed(1)}% real)'
-          : '';
-      onFailed('Deepfake detected$scoreStr');
-      notifyListeners();
-      return;
+    if (_config.enableFaceId) {
+      final (withId, failure) = await _resolveFaceId(finalResult, isStale);
+      if (failure != null || isStale()) return (withId, failure);
+      finalResult = withId;
     }
 
     // Encode the best-frontal frame to JPEG for LivenessResult.bestFrontalImageBytes.
-    // Only on success — a failed/aborted session has no use for the capture.
-    // Runs on a background isolate (Isolate.run) — a full-resolution frame is
-    // ~2M pixels of manual YUV/BGRA->RGB conversion plus JPEG encoding, which
-    // would otherwise block the UI isolate right as notifyListeners()/onSuccess
-    // fire here. Same reasoning as compute() elsewhere (frame_processor.dart,
-    // face_identity_service.dart) for comparable per-pixel work.
-    if (finalResult.isSuccess &&
-        _config.enableBestFrontalCapture &&
-        _bestFrontalFrame != null) {
+    // On a background isolate: converting and encoding a full-resolution frame
+    // would otherwise block the UI just as the session ends.
+    if (_config.enableBestFrontalCapture && _bestFrontalFrame != null) {
       // Best-effort: a capture failure must never prevent onSuccess firing.
-      Uint8List? jpeg;
       try {
-        jpeg = await encodeFrameToJpegInBackground(
+        final jpeg = await encodeFrameToJpegInBackground(
           _bestFrontalFrame!,
           quality: _config.bestFrontalJpegQuality,
         );
+        if (jpeg != null) finalResult = finalResult.withBestFrontalImage(jpeg);
       } catch (e) {
         debugPrint('[LivenessController] Best-frontal capture failed: $e');
       }
-      if (_isDisposed) return;
-      if (jpeg != null) {
-        finalResult = finalResult.withBestFrontalImage(jpeg);
-      }
+    }
+    return (finalResult, null);
+  }
+
+  /// Frames for the identity embedding, best source first.
+  List<_IdentityFrame> _identityFrames() {
+    final frames = _detectorFrames.isEmpty
+        ? List.of(_frontalFrames)
+        : List.of(_detectorFrames);
+    // A slow detector may deliver only one or two frames in a short session;
+    // averaging needs a few more, so add frames located by ML Kit.
+    for (final f in _frontalFrames) {
+      if (frames.length >= _minFrontalFrames) break;
+      if (!frames.any((x) => identical(x.raw, f.raw))) frames.add(f);
+    }
+    if (frames.isEmpty) {
+      final raw  = _bestFrontalFrame ?? _lastRawFrame;
+      final face = _bestFrontalFace  ?? _currentFace;
+      if (raw != null && face != null) frames.add(_IdentityFrame.fromFace(raw, face));
+    }
+    return frames;
+  }
+
+  /// Matches or registers the face according to [LivenessConfig.faceIdMode].
+  ///
+  /// Login and enrolment sessions fail when the face could not be checked.
+  /// Only [FaceIdMode.auto] succeeds without a face ID in that case.
+  Future<(LivenessResult, String?)> _resolveFaceId(
+    LivenessResult result, bool Function() isStale,
+  ) async {
+    final required = _config.faceIdMode != FaceIdMode.auto;
+    final identity = _faceIdentity;
+    if (identity == null || !identity.isReady) {
+      return (result, required
+          ? 'Face ID is not available — check the internet connection and try again'
+          : null);
     }
 
-    if (finalResult.isSuccess) {
-      onSuccess(finalResult);
-    } else {
-      onFailed(finalResult.failureReason ?? 'Liveness check failed');
+    final frames = _identityFrames();
+    debugPrint('[FaceId] frames=${frames.length} '
+        '(detector=${_detectorFrames.length} mlkit=${_frontalFrames.length})  '
+        'bestScore=${_bestFrontalScore.toStringAsFixed(1)}°');
+
+    final embeddings = <List<double>>[];
+    for (final f in frames) {
+      final emb = await identity.computeEmbedding(
+        imageBytes:        f.raw.imageBytes,
+        imageWidth:        f.raw.imageWidth,
+        imageHeight:       f.raw.imageHeight,
+        faceBoundingBox:   f.box,
+        sensorOrientation: f.raw.sensorOrientation,
+        leftEyeX:          f.leftEye?.dx,
+        leftEyeY:          f.leftEye?.dy,
+        rightEyeX:         f.rightEye?.dx,
+        rightEyeY:         f.rightEye?.dy,
+      );
+      if (isStale()) return (result, null);
+      if (emb != null) embeddings.add(emb);
     }
-    notifyListeners();
+
+    final match = await identity.identifyFromEmbeddings(embeddings);
+    if (match == null) {
+      return (result, required
+          ? 'Your face could not be read clearly — face the camera in good light and try again'
+          : null);
+    }
+    if (match.isNotFound) {
+      debugPrint('[FaceId] Verification failed — face not found  '
+          'bestSim=${match.similarity.toStringAsFixed(3)}');
+      return (result, 'Face not matched — face the camera in good light and '
+          'try again, or register first');
+    }
+    final withId = result.withFaceId(
+      match.faceId ?? '',
+      isNew: match.isNew,
+      alreadyRegistered: match.isDuplicate,
+      matchScore: match.similarity,
+    );
+    if (match.isDuplicate) {
+      debugPrint('[FaceId] Registration blocked — duplicate face ${match.faceId}  '
+          'sim=${match.similarity.toStringAsFixed(3)}');
+      return (withId, 'Face already registered');
+    }
+    return (withId, null);
   }
 
   // ── Face-crop brightness heuristic ─────────────────────────────────────
@@ -1024,51 +1027,16 @@ class LivenessController extends ChangeNotifier {
   /// Computes the mean luminance of the face bounding box in the raw frame.
   /// Sparse sampling (every 8th pixel) keeps this fast on the main thread.
   double _faceCropBrightness(RawFrameData frame, Rect bbox) {
-    final bytes = frame.imageBytes;
-    final w = frame.imageWidth;
-    final h = frame.imageHeight;
+    final sampler = frame.sampler;
+    final box = sampler.bufferBox(bbox.left, bbox.top, bbox.right, bbox.bottom);
     int sum = 0, count = 0;
-
-    if (Platform.isIOS) {
-      // BGRA8888 — ML Kit uses rotation 0 on iOS
-      final x0 = bbox.left.toInt().clamp(0, w - 1);
-      final y0 = bbox.top.toInt().clamp(0, h - 1);
-      final x1 = bbox.right.toInt().clamp(0, w);
-      final y1 = bbox.bottom.toInt().clamp(0, h);
-      for (int y = y0; y < y1; y += 8) {
-        for (int x = x0; x < x1; x += 8) {
-          final p = (y * w + x) * 4;
-          // BT.601 luminance
-          sum += (77 * bytes[p + 2] + 150 * bytes[p + 1] + 29 * bytes[p]) >> 8;
-          count++;
-        }
-      }
-    } else {
-      // NV21 — reverse ML Kit rotation to get sensor-space coordinates
-      late double nl, nt, nr, nb;
-      switch (frame.sensorOrientation) {
-        case 270:
-          nl = bbox.top; nt = h - 1 - bbox.right; nr = bbox.bottom; nb = h - 1 - bbox.left;
-        case 90:
-          nl = w - 1 - bbox.bottom; nt = bbox.left; nr = w - 1 - bbox.top; nb = bbox.right;
-        case 180:
-          nl = w - 1 - bbox.right; nt = h - 1 - bbox.bottom;
-          nr = w - 1 - bbox.left; nb = h - 1 - bbox.top;
-        default:
-          nl = bbox.left; nt = bbox.top; nr = bbox.right; nb = bbox.bottom;
-      }
-      final x0 = nl.toInt().clamp(0, w - 1);
-      final y0 = nt.toInt().clamp(0, h - 1);
-      final x1 = nr.toInt().clamp(0, w);
-      final y1 = nb.toInt().clamp(0, h);
-      for (int y = y0; y < y1; y += 8) {
-        for (int x = x0; x < x1; x += 8) {
-          final idx = y * w + x;
-          if (idx < w * h) { sum += bytes[idx] & 0xFF; count++; }
-        }
+    for (int y = box.top; y < box.bottom; y += 8) {
+      for (int x = box.left; x < box.right; x += 8) {
+        sum += sampler.lumaAt(x, y);
+        count++;
       }
     }
-    return count > 0 ? (sum / count) / 255.0 : 0.5;
+    return (sum / count) / 255.0;
   }
 
   /// Temporal variance of face-crop brightness over the last N frames.
@@ -1089,73 +1057,22 @@ class LivenessController extends ChangeNotifier {
   /// High value = texture-rich (real face skin pores / wrinkles / highlights).
   /// Low value  = smooth (H.264-compressed video on a screen, printed photo).
   double _faceCropLaplacianVariance(RawFrameData frame, Rect bbox) {
-    final bytes = frame.imageBytes;
-    final w = frame.imageWidth;
-    final h = frame.imageHeight;
+    final sampler = frame.sampler;
+    final box = sampler.bufferBox(bbox.left, bbox.top, bbox.right, bbox.bottom);
+    final right = box.right - 1, bottom = box.bottom - 1;
 
     double sumSq = 0.0, sum = 0.0;
     int count = 0;
-
-    if (Platform.isIOS) {
-      // BGRA8888 layout — convert to BT.601 luma
-      final x0 = (bbox.left.toInt()   + 1).clamp(1, w - 2);
-      final y0 = (bbox.top.toInt()    + 1).clamp(1, h - 2);
-      final x1 = (bbox.right.toInt()  - 1).clamp(x0, w - 1);
-      final y1 = (bbox.bottom.toInt() - 1).clamp(y0, h - 1);
-
-      int lumaAt(int px, int py) {
-        final p = (py * w + px) * 4;
-        return (77 * bytes[p + 2] + 150 * bytes[p + 1] + 29 * bytes[p]) >> 8;
-      }
-
-      for (int y = y0; y < y1; y += 4) {
-        for (int x = x0; x < x1; x += 4) {
-          final lap = (lumaAt(x, y) * 4
-              - lumaAt(x - 1, y) - lumaAt(x + 1, y)
-              - lumaAt(x, y - 1) - lumaAt(x, y + 1))
-              .toDouble();
-          sum   += lap;
-          sumSq += lap * lap;
-          count++;
-        }
-      }
-    } else {
-      // NV21 — Y plane is the first w*h bytes; reverse ML Kit rotation
-      late double nl, nt, nr, nb;
-      switch (frame.sensorOrientation) {
-        case 270:
-          nl = bbox.top;             nt = h - 1 - bbox.right;
-          nr = bbox.bottom;          nb = h - 1 - bbox.left;
-        case 90:
-          nl = w - 1 - bbox.bottom;  nt = bbox.left;
-          nr = w - 1 - bbox.top;     nb = bbox.right;
-        case 180:
-          nl = w - 1 - bbox.right;   nt = h - 1 - bbox.bottom;
-          nr = w - 1 - bbox.left;    nb = h - 1 - bbox.top;
-        default:
-          nl = bbox.left;  nt = bbox.top;
-          nr = bbox.right; nb = bbox.bottom;
-      }
-      final x0 = (nl.toInt() + 1).clamp(1, w - 2);
-      final y0 = (nt.toInt() + 1).clamp(1, h - 2);
-      final x1 = (nr.toInt() - 1).clamp(x0, w - 1);
-      final y1 = (nb.toInt() - 1).clamp(y0, h - 1);
-
-      for (int y = y0; y < y1; y += 4) {
-        for (int x = x0; x < x1; x += 4) {
-          final c = bytes[y * w + x      ] & 0xFF;
-          final l = bytes[y * w + (x - 1)] & 0xFF;
-          final r = bytes[y * w + (x + 1)] & 0xFF;
-          final u = bytes[(y - 1) * w + x] & 0xFF;
-          final d = bytes[(y + 1) * w + x] & 0xFF;
-          final lap = (c * 4 - l - r - u - d).toDouble();
-          sum   += lap;
-          sumSq += lap * lap;
-          count++;
-        }
+    for (int y = box.top + 1; y < bottom; y += 4) {
+      for (int x = box.left + 1; x < right; x += 4) {
+        final lap = (sampler.lumaAt(x, y) * 4
+            - sampler.lumaAt(x - 1, y) - sampler.lumaAt(x + 1, y)
+            - sampler.lumaAt(x, y - 1) - sampler.lumaAt(x, y + 1)).toDouble();
+        sum   += lap;
+        sumSq += lap * lap;
+        count++;
       }
     }
-
     if (count < 5) return 0.0;
     final mean = sum / count;
     return sumSq / count - mean * mean; // Var = E[x²] − E[x]²
@@ -1165,45 +1082,23 @@ class LivenessController extends ChangeNotifier {
 
   /// Samples mean luma for each of the 9 face-crop grid regions this frame.
   void _updateRegionBrightness(RawFrameData frame, Rect bbox) {
-    final bytes = frame.imageBytes;
-    final iw    = frame.imageWidth;
-    final ih    = frame.imageHeight;
-    final bw    = bbox.width;
-    final bh    = bbox.height;
+    final sampler = frame.sampler;
+    final box = sampler.bufferBox(bbox.left, bbox.top, bbox.right, bbox.bottom);
+    final bw = box.right - box.left, bh = box.bottom - box.top;
 
     for (int gy = 0; gy < _hetGridSize; gy++) {
       for (int gx = 0; gx < _hetGridSize; gx++) {
-        final idx = gy * _hetGridSize + gx;
-        // Sub-region bounds in face-crop space (then clamped to frame)
-        final rx0 = (bbox.left   + bw * gx       / _hetGridSize).toInt().clamp(0, iw - 1);
-        final ry0 = (bbox.top    + bh * gy       / _hetGridSize).toInt().clamp(0, ih - 1);
-        final rx1 = (bbox.left   + bw * (gx + 1) / _hetGridSize).toInt().clamp(1, iw);
-        final ry1 = (bbox.top    + bh * (gy + 1) / _hetGridSize).toInt().clamp(1, ih);
-
+        final y1 = box.top  + bh * (gy + 1) ~/ _hetGridSize;
+        final x1 = box.left + bw * (gx + 1) ~/ _hetGridSize;
         int sum = 0, count = 0;
-        if (Platform.isIOS) {
-          for (int y = ry0; y < ry1; y += 6) {
-            for (int x = rx0; x < rx1; x += 6) {
-              final p = (y * iw + x) * 4;
-              sum += (77 * bytes[p + 2] + 150 * bytes[p + 1] + 29 * bytes[p]) >> 8;
-              count++;
-            }
-          }
-        } else {
-          // NV21 — use Y plane directly (orientation correction intentionally
-          // skipped here because we care only about relative region changes,
-          // not absolute spatial position)
-          for (int y = ry0; y < ry1; y += 6) {
-            for (int x = rx0; x < rx1; x += 6) {
-              final i2 = y * iw + x;
-              if (i2 < iw * ih) { sum += bytes[i2] & 0xFF; count++; }
-            }
+        for (int y = box.top + bh * gy ~/ _hetGridSize; y < y1; y += 6) {
+          for (int x = box.left + bw * gx ~/ _hetGridSize; x < x1; x += 6) {
+            sum += sampler.lumaAt(x, y);
+            count++;
           }
         }
-
-        final brightness = count > 0 ? (sum / count) / 255.0 : 0.5;
-        final hist = _hetHistory[idx];
-        hist.add(brightness);
+        final hist = _hetHistory[gy * _hetGridSize + gx];
+        hist.add(count > 0 ? (sum / count) / 255.0 : 0.5);
         if (hist.length > 60) hist.removeAt(0);
       }
     }
@@ -1241,26 +1136,29 @@ class LivenessController extends ChangeNotifier {
 
   Future<void> reset() async {
     if (!_isInitialized) return;
+    _session++;
+    _outcome = null;
     _engine?.reset(_actions);
     _currentFace                 = null;
     _lastQuality                 = null;
     _lastRawFrame                = null;
     _lastMeshData                = null;
     _frontalFrames.clear();
+    _detectorFrames.clear();
     _bestFrontalFrame            = null;
     _bestFrontalFace             = null;
-    _bestFrontalDetection        = null;
     _bestFrontalScore            = double.infinity;
     _yoloModelDownloadProgress   = null;
     _scrfdModelDownloadProgress  = null;
     _isSecondaryDetectorRunning  = false;
+    _secondaryDetectorFuture     = null;
     _secondaryDetectorRunCount   = 0;
     _lastSecondaryDetectionCount = null;
-    _lastTfliteScore             = null;
+    _tfliteScores.reset();
     _isTfliteRunning             = false;
     _tfliteFuture                = null;
     _tfliteModelDownloadProgress = null;
-    _lastVideoReplayScore        = null;
+    _videoReplayScores.reset();
     _isVideoReplayRunning        = false;
     _videoReplayFuture           = null;
     _faceCropBrightnessHistory.clear();
@@ -1285,18 +1183,19 @@ class LivenessController extends ChangeNotifier {
     await _faceIdentity?.clearAllFaces();
   }
 
+  /// Ignored after [dispose], so work finishing late cannot throw.
+  @override
+  void notifyListeners() {
+    if (!_isDisposed) super.notifyListeners();
+  }
+
   @override
   Future<void> dispose() async {
+    if (_isDisposed) return;
     _isDisposed = true;
+    super.dispose();
     await _cameraService.dispose();
     await _faceDetector.dispose();
-    _tflite?.dispose();
-    _videoReplay?.dispose();
-    _faceIdentity?.dispose();
-    _yoloDetector?.dispose();
-    _scrfdDetector?.dispose();
-    _engine?.dispose();
-    super.dispose();
+    _releaseModels();
   }
 }
-

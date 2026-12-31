@@ -1,5 +1,3 @@
-import 'dart:io' show Platform;
-
 import '../ml/face_detector_service.dart';
 
 // ignore_for_file: constant_identifier_names
@@ -98,49 +96,16 @@ class OpticalFlowAnalyzer {
   /// Downsample the face crop to a [_tw]×[_th] luma thumbnail.
   List<int> _extractThumb(RawFrameData frame,
       ({double left, double top, double right, double bottom}) bbox) {
-    final bytes = frame.imageBytes;
-    final iw    = frame.imageWidth;
-    final ih    = frame.imageHeight;
-
-    double bL, bT, bR, bB;
-    if (Platform.isIOS) {
-      bL = bbox.left;  bT = bbox.top;
-      bR = bbox.right; bB = bbox.bottom;
-    } else {
-      switch (frame.sensorOrientation) {
-        case 270:
-          bL = bbox.top;              bT = ih - 1 - bbox.right;
-          bR = bbox.bottom;           bB = ih - 1 - bbox.left;
-        case 90:
-          bL = iw - 1 - bbox.bottom;  bT = bbox.left;
-          bR = iw - 1 - bbox.top;     bB = bbox.right;
-        case 180:
-          bL = iw - 1 - bbox.right;   bT = ih - 1 - bbox.bottom;
-          bR = iw - 1 - bbox.left;    bB = ih - 1 - bbox.top;
-        default:
-          bL = bbox.left;  bT = bbox.top;
-          bR = bbox.right; bB = bbox.bottom;
-      }
-    }
-
-    final x0 = bL.toInt().clamp(0, iw - 1);
-    final y0 = bT.toInt().clamp(0, ih - 1);
-    final fw = (bR - bL).toInt().clamp(4, iw - x0);
-    final fh = (bB - bT).toInt().clamp(4, ih - y0);
+    // The grid may be read in buffer order: only changes between frames count.
+    final sampler = frame.sampler;
+    final box = sampler.bufferBox(bbox.left, bbox.top, bbox.right, bbox.bottom);
+    final fw = box.right - box.left, fh = box.bottom - box.top;
 
     final thumb = List<int>.filled(_tw * _th, 128);
     for (int ty = 0; ty < _th; ty++) {
       for (int tx = 0; tx < _tw; tx++) {
-        final sx = (x0 + fw * tx ~/ _tw).clamp(0, iw - 1);
-        final sy = (y0 + fh * ty ~/ _th).clamp(0, ih - 1);
-        int luma;
-        if (Platform.isIOS) {
-          final p = (sy * iw + sx) * 4;
-          luma = (77 * bytes[p + 2] + 150 * bytes[p + 1] + 29 * bytes[p]) >> 8;
-        } else {
-          final idx = sy * iw + sx;
-          luma = idx < iw * ih ? (bytes[idx] & 0xFF) : 128;
-        }
+        final luma = sampler.lumaAt(
+            box.left + fw * tx ~/ _tw, box.top + fh * ty ~/ _th);
         thumb[ty * _tw + tx] = luma;
       }
     }

@@ -8,6 +8,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
+import 'frame_sampler.dart';
+
 /// Result from TFLite model inference.
 class TFLiteResult {
   const TFLiteResult({
@@ -44,12 +46,12 @@ class _InitMsg {
   final int inputSize;
   final SendPort replyPort;
   // Index in the output tensor that holds the "real" class score.
-  // 0 = bundled FaceAntiSpoofing model, 1 = MiniFASNet format [spoof, real].
+  // 1 = MiniFASNet (class 1 is real, the others are attacks).
   final int realClassIndex;
   // Scale factor for the square crop around the face centre.
   // 1.4 = default (20% padding each side). 2.7 = MiniFASNet required scale.
   final double cropScale;
-  // When true: output BGR channels with ImageNet normalization (MiniFASNet).
+  // When true: MiniFASNet input (BGR, 0–255, aspect-preserving crop).
   // When false: output RGB channels with [-1, 1] normalization (default).
   final bool useImageNetBgr;
 }
@@ -82,6 +84,9 @@ class _ResultMsg {
   final double? spoofScore;
   final String? error;
 }
+
+// Error marker for requests still pending when the service is disposed.
+const String _kDisposed = 'disposed';
 
 class _DisposeMsg {
   const _DisposeMsg();
@@ -121,13 +126,18 @@ void _tfliteWorker(_InitMsg init) {
     if (msg is! _RunMsg) return;
     try {
       final bytes = msg.imageData.materialize().asUint8List();
-      final input = msg.isIOS
-          ? _bgraFloat32(bytes, msg.imageWidth, msg.imageHeight,
-              msg.bboxLeft, msg.bboxTop, msg.bboxRight, msg.bboxBottom,
-              init.inputSize, init.cropScale, init.useImageNetBgr)
-          : _nv21Float32(bytes, msg.imageWidth, msg.imageHeight,
-              msg.bboxLeft, msg.bboxTop, msg.bboxRight, msg.bboxBottom,
-              msg.sensorOrientation, init.inputSize, init.cropScale, init.useImageNetBgr);
+      final input = prepareAntiSpoofInput(
+        FrameSampler(
+          bytes: bytes,
+          bufferWidth: msg.imageWidth, bufferHeight: msg.imageHeight,
+          format: msg.isIOS ? FramePixelFormat.bgra8888 : FramePixelFormat.nv21,
+          rotation: msg.isIOS ? 0 : msg.sensorOrientation,
+        ),
+        msg.bboxLeft, msg.bboxTop, msg.bboxRight, msg.bboxBottom,
+        size: init.inputSize,
+        cropScale: init.cropScale,
+        miniFasNet: init.useImageNetBgr,
+      );
 
       interp!.getInputTensor(0).data = input.buffer.asUint8List();
       interp.invoke();
@@ -149,129 +159,93 @@ void _tfliteWorker(_InitMsg init) {
 
 // ── Preprocessing (top-level, isolate-safe — no dart:ui) ─────────────────────
 
-// No pre-computed normalization constants needed here.
-// When useImageNetBgr=true the model receives BGR channels in the simple [-1,1]
-// range, which is the expected input for MiniFASNet's NormalisedMiniFAS wrapper
-// (the wrapper itself applies the (x+1)/2 and ImageNet mean/std operations).
+/// Builds the model input from the upright face crop.
+///
+/// Default format: square crop, RGB, [-1, 1].
+///
+/// With [miniFasNet], the format the bundled MiniFASNet was trained on: the
+/// face box enlarged by [cropScale] with its aspect ratio kept and shifted to
+/// stay inside the frame, BGR, 0–255. The bundled file starts by computing
+/// `(x + 1) / 2`, so pixels are sent as `2 * p - 1` to reach the network as
+/// 0–255. Sent as [-1, 1] instead, every face, real or fake, scores the same.
+@visibleForTesting
+Float32List prepareAntiSpoofInput(
+  FrameSampler frame,
+  double left, double top, double right, double bottom, {
+  required int size,
+  required double cropScale,
+  required bool miniFasNet,
+}) {
+  final w = frame.width, h = frame.height;
+  final cx = (left + right) / 2, cy = (top + bottom) / 2;
+  final boxW = math.max(right - left, 1.0), boxH = math.max(bottom - top, 1.0);
+  final double x0, y0, cropW, cropH;
+  if (miniFasNet) {
+    final s = math.min(cropScale, math.min((w - 1) / boxW, (h - 1) / boxH));
+    cropW = boxW * s;
+    cropH = boxH * s;
+    // max(0, …): rounding can make the free space slightly negative.
+    x0 = (cx - cropW / 2).clamp(0.0, math.max(0.0, w - 1 - cropW));
+    y0 = (cy - cropH / 2).clamp(0.0, math.max(0.0, h - 1 - cropH));
+  } else {
+    final half = math.max(boxW, boxH) * cropScale / 2;
+    x0 = math.max(0.0, cx - half);
+    y0 = math.max(0.0, cy - half);
+    cropW = math.max(1.0, math.min(w.toDouble(), cx + half) - x0);
+    cropH = math.max(1.0, math.min(h.toDouble(), cy + half) - y0);
+  }
 
-/// Compute a centred square crop.
-/// Returns [x0, y0, cropW, cropH].
-List<int> _squareCrop(
-    double bL, double bT, double bR, double bB,
-    double cropScale, int imgW, int imgH) {
-  final cx = (bL + bR) * 0.5;
-  final cy = (bT + bB) * 0.5;
-  final half = math.max(bR - bL, bB - bT) * cropScale * 0.5;
-  final x0 = (cx - half).clamp(0.0, (imgW - 1).toDouble()).toInt();
-  final y0 = (cy - half).clamp(0.0, (imgH - 1).toDouble()).toInt();
-  final x1 = (cx + half).clamp(0.0, imgW.toDouble()).toInt();
-  final y1 = (cy + half).clamp(0.0, imgH.toDouble()).toInt();
-  return [x0, y0, (x1 - x0).clamp(1, imgW - x0), (y1 - y0).clamp(1, imgH - y0)];
-}
-
-Float32List _bgraFloat32(
-  Uint8List bytes, int w, int h,
-  double bL, double bT, double bR, double bB,
-  int sz, double cropScale, bool useImageNetBgr,
-) {
-  final c = _squareCrop(bL, bT, bR, bB, cropScale, w, h);
-  final x0 = c[0], y0 = c[1], cw = c[2], ch = c[3];
-  final out = Float32List(sz * sz * 3);
+  final out = Float32List(size * size * 3);
   int i = 0;
-  for (int dy = 0; dy < sz; dy++) {
-    for (int dx = 0; dx < sz; dx++) {
-      final sx = (x0 + dx * cw ~/ sz).clamp(0, w - 1);
-      final sy = (y0 + dy * ch ~/ sz).clamp(0, h - 1);
-      final p = (sy * w + sx) * 4;
-      // BGRA layout: bytes[p]=B, [p+1]=G, [p+2]=R
-      if (useImageNetBgr) {
-        // BGR channel order, simple [-1,1] — NormalisedMiniFAS wrapper input.
-        // The wrapper applies (x+1)/2 then ImageNet mean/std internally.
-        out[i++] = bytes[p    ] / 127.5 - 1.0; // B → [-1, 1]
-        out[i++] = bytes[p + 1] / 127.5 - 1.0; // G → [-1, 1]
-        out[i++] = bytes[p + 2] / 127.5 - 1.0; // R → [-1, 1]
+  for (int y = 0; y < size; y++) {
+    for (int x = 0; x < size; x++, i += 3) {
+      frame.bilinear(x0 + (x + 0.5) * cropW / size - 0.5,
+          y0 + (y + 0.5) * cropH / size - 0.5, out, i);
+      if (miniFasNet) {
+        final r = out[i];
+        out[i]     = out[i + 2] * 2 - 1;
+        out[i + 1] = out[i + 1] * 2 - 1;
+        out[i + 2] = r * 2 - 1;
       } else {
-        out[i++] = bytes[p + 2] / 127.5 - 1.0; // R → [-1, 1]
-        out[i++] = bytes[p + 1] / 127.5 - 1.0; // G
-        out[i++] = bytes[p    ] / 127.5 - 1.0; // B
+        out[i]     = out[i]     / 127.5 - 1.0;
+        out[i + 1] = out[i + 1] / 127.5 - 1.0;
+        out[i + 2] = out[i + 2] / 127.5 - 1.0;
       }
     }
   }
   return out;
 }
 
-Float32List _nv21Float32(
-  Uint8List nv21, int origW, int origH,
-  double bL, double bT, double bR, double bB,
-  int sensorOri, int sz, double cropScale, bool useImageNetBgr,
-) {
-  // Reverse the rotation ML Kit applied → raw NV21 coordinate space
-  late double nl, nt, nr, nb;
-  switch (sensorOri) {
-    case 270:
-      nl = bT; nt = origH - 1 - bR; nr = bB; nb = origH - 1 - bL;
-    case 90:
-      nl = origW - 1 - bB; nt = bL; nr = origW - 1 - bT; nb = bR;
-    case 180:
-      nl = origW - 1 - bR; nt = origH - 1 - bB;
-      nr = origW - 1 - bL; nb = origH - 1 - bT;
-    default:
-      nl = bL; nt = bT; nr = bR; nb = bB;
-  }
-  final c = _squareCrop(nl, nt, nr, nb, cropScale, origW, origH);
-  final x0 = c[0], y0 = c[1], cw = c[2], ch = c[3];
-  final out = Float32List(sz * sz * 3);
-  int i = 0;
-  for (int dy = 0; dy < sz; dy++) {
-    for (int dx = 0; dx < sz; dx++) {
-      final sx = (x0 + dx * cw ~/ sz).clamp(0, origW - 1);
-      final sy = (y0 + dy * ch ~/ sz).clamp(0, origH - 1);
-      final yVal   = nv21[sy * origW + sx] & 0xFF;
-      final uvBase = origW * origH + (sy >> 1) * origW + (sx & ~1);
-      final vVal   = nv21[uvBase    ] & 0xFF;
-      final uVal   = nv21[uvBase + 1] & 0xFF;
-      final r = (yVal + 1.402   * (vVal - 128)).round().clamp(0, 255);
-      final g = (yVal - 0.34414 * (uVal - 128) - 0.71414 * (vVal - 128)).round().clamp(0, 255);
-      final b = (yVal + 1.772   * (uVal - 128)).round().clamp(0, 255);
-      if (useImageNetBgr) {
-        // BGR channel order, simple [-1,1] — NormalisedMiniFAS wrapper input.
-        out[i++] = b / 127.5 - 1.0; // B → [-1, 1]
-        out[i++] = g / 127.5 - 1.0; // G → [-1, 1]
-        out[i++] = r / 127.5 - 1.0; // R → [-1, 1]
-      } else {
-        out[i++] = r / 127.5 - 1.0; // normalised to [-1, 1]
-        out[i++] = g / 127.5 - 1.0;
-        out[i++] = b / 127.5 - 1.0;
-      }
-    }
-  }
-  return out;
+/// Class probabilities from a model output: used as is when they already are
+/// probabilities, otherwise put through softmax.
+@visibleForTesting
+List<double> classProbabilities(List<double> out) {
+  final sum = out.reduce((a, b) => a + b);
+  if ((sum - 1.0).abs() < 1e-3 && out.every((v) => v >= 0.0)) return out;
+  final maxV = out.reduce(math.max);
+  final e = out.map((v) => math.exp(v - maxV)).toList();
+  final total = e.reduce((a, b) => a + b);
+  return e.map((v) => v / total).toList();
 }
 
 _ResultMsg _singleScore(int id, Float32List out, int realIdx) {
-  if (out.length < 2) return _ResultMsg(id, realScore: 0.5, spoofScore: 0.5);
-  // Softmax handles both raw logits and pre-softmaxed outputs correctly
-  final maxV = out.reduce(math.max);
-  final e0   = math.exp(out[0] - maxV);
-  final e1   = math.exp(out[1] - maxV);
-  final sum  = e0 + e1;
-  final r = (realIdx == 0 ? e0 : e1) / sum;
-  final s = (realIdx == 0 ? e1 : e0) / sum;
-  return _ResultMsg(id, realScore: r, spoofScore: s);
+  if (realIdx >= out.length || out.length < 2) {
+    return _ResultMsg(id, error: 'unexpected output size ${out.length}');
+  }
+  // Every other class counts as an attack (MiniFASNet has two of them).
+  final real = classProbabilities(out)[realIdx];
+  return _ResultMsg(id, realScore: real, spoofScore: 1.0 - real);
 }
 
 _ResultMsg _dualScore(int id, Float32List clss, Float32List leaf) {
-  final maxV = clss.reduce(math.max);
-  final expV = clss.map((v) => math.exp(v - maxV)).toList();
-  final sumE = expV.reduce((a, b) => a + b);
+  final p = classProbabilities(clss);
   double spoofFraction = 0.0;
   for (int i = 0; i < clss.length; i++) {
-    spoofFraction += (expV[i] / sumE) * leaf[i];
+    spoofFraction += p[i] * leaf[i];
   }
   spoofFraction = spoofFraction.clamp(0.0, 1.0);
   // leaf[i]=1 means spoof vote, so spoofFraction = spoof score
-  final realScore = 1.0 - spoofFraction;
-  return _ResultMsg(id, realScore: realScore, spoofScore: spoofFraction);
+  return _ResultMsg(id, realScore: 1.0 - spoofFraction, spoofScore: spoofFraction);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -295,12 +269,13 @@ class TFLiteService {
   final int inputSize;
   /// Index in the single-tensor output that holds the "real" class score.
   /// 0 = bundled FaceAntiSpoofing model (out[0]=real).
-  /// 1 = MiniFASNet format (out[0]=spoof, out[1]=real).
+  /// 1 = MiniFASNet format (out[1]=real, every other class is an attack).
   final int realClassIndex;
   /// Scale factor for the square crop around the face centre.
   /// 1.4 = default. 2.7 = MiniFASNet required scale for screen-artifact detection.
   final double cropScale;
-  /// When true: BGR channels + ImageNet normalization (MiniFASNet).
+  /// When true: the bundled MiniFASNet's input format — BGR, 0–255, and a crop
+  /// that keeps the face box's aspect ratio. The name is historical.
   /// When false: RGB channels + [-1, 1] normalization (default).
   final bool useImageNetBgr;
 
@@ -418,6 +393,7 @@ class TFLiteService {
         },
       );
 
+      if (result.error == _kDisposed) return null;
       if (result.error != null) {
         debugPrint('[TFLiteService] Inference error: ${result.error}');
         return null;
@@ -447,8 +423,8 @@ class TFLiteService {
     _workerPort = null;
     _mainPort   = null;
     _isLoaded   = false;
-    for (final c in _pending.values) {
-      if (!c.isCompleted) c.completeError(StateError('TFLiteService disposed'));
+    for (final e in _pending.entries) {
+      if (!e.value.isCompleted) e.value.complete(_ResultMsg(e.key, error: _kDisposed));
     }
     _pending.clear();
   }

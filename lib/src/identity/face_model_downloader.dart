@@ -1,8 +1,4 @@
-import 'dart:io';
-
-import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
+import '../ml/model_file_store.dart';
 
 /// Downloads and caches the FaceNet TFLite model on first use.
 ///
@@ -28,80 +24,29 @@ class FaceModelDownloader {
 
   FaceModelDownloader({this.onProgress});
 
+  static const _store = ModelFileStore(
+    tag: 'FaceModelDownloader',
+    fileName: _modelFileName,
+    bundledUrl: _modelUrl,
+    minValidBytes: _minValidBytes,
+    bundledSha256: 'd7c1f7f130376982c7004920ddc41925ac2e5aecf6522f476c8bbb3669db7013',
+    bundledBytes: 23705216,
+  );
+
   /// Returns the local path to the cached model, downloading it if needed.
   ///
   /// Throws [FaceModelDownloadException] on failure.
   Future<String> ensureModel() async {
-    final dir   = await getApplicationDocumentsDirectory();
-    final path  = '${dir.path}/$_modelFileName';
-    final file  = File(path);
-
-    if (await _isValid(file)) {
-      debugPrint('[FaceModelDownloader] Using cached model at $path');
-      return path;
-    }
-
-    debugPrint('[FaceModelDownloader] Downloading FaceNet model (~23 MB)…');
-    await _download(_modelUrl, file);
-
-    if (!await _isValid(file)) {
-      // Primary failed — try fallback
-      debugPrint('[FaceModelDownloader] Primary download incomplete, trying fallback…');
-      await _download(_fallbackUrl, file);
-    }
-
-    if (!await _isValid(file)) {
-      throw const FaceModelDownloadException(
-        'Failed to download the FaceNet model from both primary and fallback URLs.\n'
-        'Check your internet connection and try again.',
-      );
-    }
-
-    debugPrint('[FaceModelDownloader] Model ready: $path');
-    return path;
+    final path = await _store.ensure(_modelUrl, fallbackUrl: _fallbackUrl, onProgress: onProgress);
+    if (path != null) return path;
+    throw const FaceModelDownloadException(
+      'Failed to download the FaceNet model from both primary and fallback URLs.\n'
+      'Check your internet connection and try again.',
+    );
   }
 
-  Future<bool> _isValid(File file) async {
-    if (!await file.exists()) return false;
-    final size = await file.length();
-    return size >= _minValidBytes;
-  }
-
-  Future<void> _download(String url, File dest) async {
-    try {
-      final request  = http.Request('GET', Uri.parse(url));
-      final response = await http.Client().send(request);
-
-      if (response.statusCode != 200) {
-        debugPrint('[FaceModelDownloader] HTTP ${response.statusCode} from $url');
-        return;
-      }
-
-      final total   = response.contentLength ?? 0;
-      int   received = 0;
-      final sink    = dest.openWrite();
-
-      await for (final chunk in response.stream) {
-        sink.add(chunk);
-        received += chunk.length;
-        if (total > 0) onProgress?.call(received / total);
-      }
-      await sink.flush();
-      await sink.close();
-      onProgress?.call(1.0);
-    } catch (e) {
-      debugPrint('[FaceModelDownloader] Download error from $url: $e');
-      if (await dest.exists()) await dest.delete();
-    }
-  }
-
-  /// Delete the cached model (e.g. to force a re-download after an update).
-  static Future<void> clearCache() async {
-    final dir  = await getApplicationDocumentsDirectory();
-    final file = File('${dir.path}/$_modelFileName');
-    if (await file.exists()) await file.delete();
-    debugPrint('[FaceModelDownloader] Cache cleared');
-  }
+  /// Delete the cached model to force a fresh download next time.
+  static Future<void> clearCache() => _store.clear();
 }
 
 class FaceModelDownloadException implements Exception {

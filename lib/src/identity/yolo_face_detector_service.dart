@@ -7,7 +7,7 @@ import 'dart:ui' show Rect, Offset;
 import 'package:flutter/foundation.dart';
 import 'package:tflite_flutter/tflite_flutter.dart';
 
-import 'face_preprocessor.dart';
+import '../ml/frame_sampler.dart';
 import 'yolo_model_downloader.dart';
 
 /// One detected face from [YoloFaceDetectorService].
@@ -59,19 +59,16 @@ class _RunMsg {
     required this.imageData,
     required this.imageWidth,
     required this.imageHeight,
-    required this.isPrecomputedRgb,
-    required this.isIOS,
+    required this.format,
+    required this.rotation,
     required this.confidenceThreshold,
     required this.iouThreshold,
   });
   final int id;
   final TransferableTypedData imageData; // zero-copy transfer
   final int imageWidth, imageHeight;
-  // true  → imageData is tightly-packed RGB triples, row-major (a decoded
-  //         still photo — see detectFromRgbBytes)
-  // false → imageData is raw camera bytes (NV21 on Android, BGRA8888 on iOS)
-  final bool isPrecomputedRgb;
-  final bool isIOS;
+  final FramePixelFormat format;
+  final int rotation; // clockwise degrees that make the buffer upright
   final double confidenceThreshold;
   final double iouThreshold;
 }
@@ -89,6 +86,9 @@ class _ResultMsg {
   final List<double>? flatDetections;
   final String? error;
 }
+
+// Error marker for requests still pending when the service is disposed.
+const String _kDisposed = 'disposed';
 
 class _DisposeMsg {
   const _DisposeMsg();
@@ -139,9 +139,12 @@ void _yoloWorker(_InitMsg init) {
     try {
       final bytes = msg.imageData.materialize().asUint8List();
       final flat = _runInference(
-        interp!, bytes, msg.imageWidth, msg.imageHeight,
-        isPrecomputedRgb: msg.isPrecomputedRgb,
-        isIOS: msg.isIOS,
+        interp!,
+        FrameSampler(
+          bytes: bytes,
+          bufferWidth: msg.imageWidth, bufferHeight: msg.imageHeight,
+          format: msg.format, rotation: msg.rotation,
+        ),
         inputSize: inputSize,
         inputIsNCHW: inputIsNCHW,
         confidenceThreshold: msg.confidenceThreshold,
@@ -158,32 +161,13 @@ void _yoloWorker(_InitMsg init) {
 
 List<double> _runInference(
   Interpreter interp,
-  Uint8List bytes,
-  int srcW,
-  int srcH, {
-  required bool isPrecomputedRgb,
-  required bool isIOS,
+  FrameSampler frame, {
   required int inputSize,
   required bool inputIsNCHW,
   required double confidenceThreshold,
   required double iouThreshold,
 }) {
-  // Samples the source buffer directly — no rotation applied in any branch,
-  // so results land in the same "sensor space" the raw buffer is in (matches
-  // the contract FacePreprocessor.prepare(coordinatesInSensorSpace: true)
-  // expects for YOLO-sourced coordinates — see LivenessController).
-  (int, int, int) samplePixel(int x, int y) {
-    if (isPrecomputedRgb) {
-      final p = (y * srcW + x) * 3;
-      return (bytes[p], bytes[p + 1], bytes[p + 2]);
-    }
-    if (isIOS) {
-      final p = (y * srcW + x) * 4;
-      return (bytes[p + 2], bytes[p + 1], bytes[p]); // BGRA → RGB
-    }
-    final rgb = FacePreprocessor.yuv2rgbNv21(bytes, x, y, srcW, srcH);
-    return (rgb[0], rgb[1], rgb[2]);
-  }
+  final srcW = frame.width, srcH = frame.height;
 
   // ── Letterbox resize (preserve aspect ratio, pad with grey 114) ──────────
   final scale = math.min(inputSize / srcW, inputSize / srcH);
@@ -192,34 +176,31 @@ List<double> _runInference(
   final padX  = (inputSize - newW) ~/ 2;
   final padY  = (inputSize - newH) ~/ 2;
 
-  final grid = List.generate(
-    inputSize,
-    (y) => List.generate(inputSize, (x) {
-      final srcX = ((x - padX) / scale).round();
-      final srcY = ((y - padY) / scale).round();
-      if (srcX < 0 || srcX >= srcW || srcY < 0 || srcY >= srcH) {
-        return const [114 / 255.0, 114 / 255.0, 114 / 255.0];
+  final input = Float32List(inputSize * inputSize * 3)
+    ..fillRange(0, inputSize * inputSize * 3, 114 / 255.0);
+  final plane = inputSize * inputSize;
+  for (int y = 0; y < newH; y++) {
+    final srcY = (y / scale).round();
+    for (int x = 0; x < newW; x++) {
+      final rgb = frame.rgbAt((x / scale).round(), srcY);
+      final i = (y + padY) * inputSize + x + padX;
+      for (int c = 0, shift = 16; c < 3; c++, shift -= 8) {
+        // NCHW stores one plane per channel, NHWC one triple per pixel.
+        input[inputIsNCHW ? c * plane + i : i * 3 + c] =
+            ((rgb >> shift) & 0xFF) / 255.0;
       }
-      final (r, g, b) = samplePixel(srcX, srcY);
-      return [r / 255.0, g / 255.0, b / 255.0];
-    }),
-  );
+    }
+  }
 
-  final dynamic input = inputIsNCHW
-      // [1, 3, H, W] — channel planes, each H×W
-      ? [List.generate(3, (c) => List.generate(
-          inputSize, (y) => List.generate(inputSize, (x) => grid[y][x][c])))]
-      // [1, H, W, 3] — per-pixel RGB triples
-      : [grid];
+  interp.getInputTensor(0).data = input.buffer.asUint8List();
+  interp.invoke();
 
   final outputShape = interp.getOutputTensor(0).shape; // e.g. [1, 20, N] or [1, N, 20]
-  final flatLen = outputShape.reduce((a, b) => a * b);
-  final output  = List.filled(flatLen, 0.0).reshape(outputShape);
+  final output = interp.getOutputTensor(0).data.buffer.asFloat32List();
 
-  interp.run(input, output);
-
-  final detections = _decodeOutput(
+  final detections = decodeYoloOutput(
     output, outputShape,
+    inputSize: inputSize,
     scale: scale, padX: padX.toDouble(), padY: padY.toDouble(),
     srcW: srcW, srcH: srcH,
     confidenceThreshold: confidenceThreshold,
@@ -244,11 +225,13 @@ List<double> _runInference(
 /// Decodes the raw model output into image-space detections.
 ///
 /// Handles both `[1, C, N]` (channels-first) and `[1, N, C]` (anchors-first)
-/// layouts — Ultralytics TFLite exports commonly use the former, but this
-/// stays defensive since the exact layout depends on export flags.
-List<YoloFaceDetection> _decodeOutput(
-  dynamic output,
+/// layouts, and both coordinate conventions in use: pixels of the model input,
+/// or fractions of it (0–1), which is what the bundled model produces.
+@visibleForTesting
+List<YoloFaceDetection> decodeYoloOutput(
+  Float32List output,
   List<int> shape, {
+  required int inputSize,
   required double scale,
   required double padX,
   required double padY,
@@ -257,24 +240,31 @@ List<YoloFaceDetection> _decodeOutput(
   required double confidenceThreshold,
 }) {
   const channels = 20; // 4 box + 1 conf + 5 keypoints * 3
-  final dim1 = shape[1], dim2 = shape[2];
-  final channelsFirst = dim1 == channels;
-  final numAnchors = channelsFirst ? dim2 : dim1;
+  final channelsFirst = shape[1] == channels;
+  final numAnchors = channelsFirst ? shape[2] : shape[1];
 
   double at(int anchor, int ch) =>
-      channelsFirst ? (output[0][ch][anchor] as num).toDouble()
-                    : (output[0][anchor][ch] as num).toDouble();
+      output[channelsFirst ? ch * numAnchors + anchor : anchor * channels + ch];
+
+  // Some of the thousands of candidate boxes are always wider than 2 pixels,
+  // so a maximum of 2 or less can only mean fractions.
+  double maxWidth = 0;
+  for (int a = 0; a < numAnchors; a++) {
+    maxWidth = math.max(maxWidth, at(a, 2));
+  }
+  final unit = maxWidth <= 2.0 ? inputSize.toDouble() : 1.0;
 
   final results = <YoloFaceDetection>[];
   for (int a = 0; a < numAnchors; a++) {
     final conf = at(a, 4);
     if (conf < confidenceThreshold) continue;
 
-    final cx = at(a, 0), cy = at(a, 1), w = at(a, 2), h = at(a, 3);
+    final cx = at(a, 0) * unit, cy = at(a, 1) * unit;
+    final w  = at(a, 2) * unit, h  = at(a, 3) * unit;
 
     Offset? kp(int idx) {
-      final x = at(a, 5 + idx * 3);
-      final y = at(a, 5 + idx * 3 + 1);
+      final x = at(a, 5 + idx * 3) * unit;
+      final y = at(a, 5 + idx * 3 + 1) * unit;
       final vis = at(a, 5 + idx * 3 + 2);
       if (vis < 0.3) return null;
       return Offset((x - padX) / scale, (y - padY) / scale);
@@ -404,7 +394,7 @@ class YoloFaceDetectorService {
       debugPrint('[YoloFaceDetectorService] Worker isolate ready — $modelPath');
     } catch (e) {
       _disposeWorker();
-      await YoloModelDownloader.clearCache();
+      await YoloModelDownloader.clearCache(modelUrl);
       throw Exception('[YoloFaceDetectorService] Load failed (cache cleared): $e');
     }
   }
@@ -412,17 +402,24 @@ class YoloFaceDetectorService {
   /// Detects faces in a raw camera frame (NV21 on Android, BGRA8888 on iOS —
   /// matching [RawFrameData]/[FacePreprocessor]'s existing contract).
   ///
+  /// Pass the camera's sensor orientation as [rotation] to detect on the
+  /// upright image; results are then in the same upright space ML Kit uses.
+  /// With the default 0 they are positions in the raw buffer. Ignored on iOS,
+  /// where frames are already upright.
+  ///
   /// Execution is fully off the caller's isolate — calling this never blocks
   /// camera-frame delivery.
   Future<List<YoloFaceDetection>> detectFromRawFrame({
     required Uint8List imageBytes,
     required int imageWidth,
     required int imageHeight,
+    int rotation = 0,
     double confidenceThreshold = 0.5,
     double iouThreshold = 0.45,
   }) => _run(
     imageBytes, imageWidth, imageHeight,
-    isPrecomputedRgb: false, isIOS: Platform.isIOS,
+    format: Platform.isIOS ? FramePixelFormat.bgra8888 : FramePixelFormat.nv21,
+    rotation: Platform.isIOS ? 0 : rotation,
     confidenceThreshold: confidenceThreshold, iouThreshold: iouThreshold,
   );
 
@@ -439,14 +436,14 @@ class YoloFaceDetectorService {
     double iouThreshold = 0.45,
   }) => _run(
     rgbBytes, width, height,
-    isPrecomputedRgb: true, isIOS: false,
+    format: FramePixelFormat.rgb888, rotation: 0,
     confidenceThreshold: confidenceThreshold, iouThreshold: iouThreshold,
   );
 
   Future<List<YoloFaceDetection>> _run(
     Uint8List bytes, int width, int height, {
-    required bool isPrecomputedRgb,
-    required bool isIOS,
+    required FramePixelFormat format,
+    required int rotation,
     required double confidenceThreshold,
     required double iouThreshold,
   }) async {
@@ -463,7 +460,7 @@ class YoloFaceDetectorService {
         id: id,
         imageData: TransferableTypedData.fromList([bytes]),
         imageWidth: width, imageHeight: height,
-        isPrecomputedRgb: isPrecomputedRgb, isIOS: isIOS,
+        format: format, rotation: rotation,
         confidenceThreshold: confidenceThreshold, iouThreshold: iouThreshold,
       ));
 
@@ -475,6 +472,7 @@ class YoloFaceDetectorService {
         },
       );
 
+      if (result.error == _kDisposed) return const [];
       if (result.error != null) {
         debugPrint('[YoloFaceDetectorService] Inference error: ${result.error}');
         return const [];
@@ -513,8 +511,8 @@ class YoloFaceDetectorService {
     _workerPort = null;
     _mainPort   = null;
     _isLoaded   = false;
-    for (final c in _pending.values) {
-      if (!c.isCompleted) c.completeError(StateError('YoloFaceDetectorService disposed'));
+    for (final e in _pending.entries) {
+      if (!e.value.isCompleted) e.value.complete(_ResultMsg(e.key, error: _kDisposed));
     }
     _pending.clear();
   }

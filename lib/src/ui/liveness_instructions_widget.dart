@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import '../models/detection_status.dart';
 import '../models/liveness_action.dart';
@@ -102,7 +104,8 @@ class _ProgressBar extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              'Step $completed of $total',
+              // The step being worked on, not the number already done.
+              'Step ${math.min(completed + 1, total)} of $total',
               style: TextStyle(
                 color: isDark ? Colors.white54 : Colors.black45,
                 fontSize: 12,
